@@ -14,6 +14,7 @@ import process from "node:process";
 import ts from "typescript";
 
 import { loadGameModuleCatalog } from "./game_module_catalog.mjs";
+import { stageLubanWithPlugin } from "./luban_plugin.mjs";
 import { publishModuleOutputs } from "./module_generated_outputs.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -34,28 +35,33 @@ if (!module.gameConfig) {
   throw new Error(`game module ${module.id} does not declare gameConfig`);
 }
 
-const lubanDll = path.join(root, "tools", "third_party", "luban", "4.10.2", "Luban.dll");
 // 服务端与客户端目标都使用去掉注释块的 schema 模板，给单模板输出上限留出余量；目录名沿用 0.7.10 的
 // server-templates，下游脚本按同一路径传 --customTemplateDir。
 // Both the server and client targets use the comment-free schema template to leave room under the
 // single-template output limit; the directory keeps its 0.7.10 name so downstream scripts pass the same path.
 const schemaTemplateDir = path.join(root, "tools", "third_party", "luban", "server-templates");
 // Luban 4.10.2 自带的 Scriban 7 把单个模板的渲染结果限制为 TemplateContext.LimitToString（默认 1,048,576
-// 字符，Luban 未覆盖）；超出时静默截成前 1,048,576 字符加 "..."，Luban 仍以 0 退出。
+// 字符，Luban 未覆盖）；超出时静默截成上限长度加 "..."，Luban 仍以 0 退出。生成器改用 TiangZ 插件代码目标
+// tiangz-typescript-json（tools/third_party/luban/plugins），它沿用官方模板、只把上限显式提高到下面的值；
+// 超出新上限时仍会截断，由 checkedSchema 拒绝。两处数值必须一致（limit 自测核对）。
 // Scriban 7 bundled with Luban 4.10.2 caps one template render at TemplateContext.LimitToString
-// (1,048,576 characters by default, not overridden by Luban); longer output is silently cut to that
-// length plus "..." while Luban still exits with code 0.
-const lubanTemplateOutputLimit = 1_048_576;
+// (1,048,576 characters by default, not overridden by Luban); longer output is silently cut to the limit
+// plus "..." while Luban still exits with code 0. The generator runs the TiangZ plugin code target
+// tiangz-typescript-json, which keeps the official templates and only raises the limit explicitly to the
+// value below; output beyond it is still cut and rejected by checkedSchema. Both values must match.
+const lubanTemplateOutputLimit = 8_388_608;
 const lubanTemplateOutputWarning = Math.floor(lubanTemplateOutputLimit * 0.9);
 const stagingRoot = await mkdtemp(path.join(os.tmpdir(), "tiangz-module-game-config-"));
 try {
+  // 官方 Luban 复制到暂存目录再放入插件，收录目录保持原样。 / Stage the official Luban plus the plugin; the vendored copy stays untouched.
+  const luban = await stageLubanWithPlugin(stagingRoot);
   const codeDirectory = path.join(stagingRoot, "code");
   const dataDirectory = path.join(stagingRoot, "data");
   await Promise.all([
     mkdir(codeDirectory, { recursive: true }),
     mkdir(dataDirectory, { recursive: true }),
   ]);
-  runLuban(module.gameConfig.target, codeDirectory, dataDirectory);
+  runLuban(luban, module.gameConfig.target, codeDirectory, dataDirectory);
 
   const schema = checkedSchema(
     await readFile(path.join(codeDirectory, "schema.ts"), "utf8"),
@@ -107,7 +113,7 @@ try {
     const client = module.gameConfig.client;
     const code = path.join(stagingRoot, "client-code");
     const dataDir = path.join(stagingRoot, "client-data");
-    runLuban(client.target, code, dataDir);
+    runLuban(luban, client.target, code, dataDir);
     const clientSchema = checkedSchema(await readFile(path.join(code, "schema.ts"), "utf8"), client.target);
     const names = (await readdir(dataDir)).filter((name) => name.endsWith(".json")).sort();
     const clientTables = Object.fromEntries(await Promise.all(names.map(async (name) => [
@@ -152,13 +158,14 @@ async function fingerprintSources(directory, excludedDirectories) {
   }
 }
 
-// 两端共用同一组 Luban 参数（含去注释模板与严格校验），只差目标名与输出目录。
-// Both targets share one Luban argument list (comment-free template, strict validation); only target and outputs differ.
-function runLuban(target, codeDirectory, dataDirectory) {
-  run("dotnet", [
-    lubanDll,
+// 两端共用同一组 Luban 参数（插件代码目标、去注释模板与严格校验），只差目标名与输出目录。
+// Both targets share one Luban argument list (plugin code target, comment-free template, strict validation);
+// only target and outputs differ.
+function runLuban(luban, target, codeDirectory, dataDirectory) {
+  run(luban.command, [
+    ...luban.args,
     "-t", target,
-    "-c", "typescript-json",
+    "-c", luban.codeTarget,
     "-d", "json",
     "--validationFailAsError",
     "--customTemplateDir", schemaTemplateDir,
@@ -207,8 +214,8 @@ function canonicalJson(value) {
 // printed with the remaining character budget for that target.
 function checkedSchema(raw, target) {
   const text = raw.replaceAll("\r\n", "\n");
-  const truncatedHint = `Luban/Scriban caps one template render at ${lubanTemplateOutputLimit} characters `
-    + "and silently appends \"...\"; reduce the tables exported to this target or split the target";
+  const truncatedHint = `the TiangZ Luban plugin caps one template render at ${lubanTemplateOutputLimit} characters `
+    + "and Scriban silently appends \"...\"; reduce the tables exported to this target or split the target";
   if (text.trimEnd().endsWith("...")) {
     throw new Error(`generated ${target} schema.ts was truncated at ${text.length} characters: ${truncatedHint}`);
   }

@@ -1,44 +1,76 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import ts from "typescript";
 
-// 回归 Luban/Scriban 单模板 1,048,576 字符输出上限：超过旧上限的服务端与客户端表集合必须完整生成并通过
-// 类型检查；任一目标真正超限时生成器必须失败且两端已发布产物都不被覆盖，而不是以 0 退出留下截断的 schema.ts。
-// Regression for the 1,048,576-character Luban/Scriban single-template output limit: server and client table
-// sets beyond the old limit must generate completely and type-check, and when either target exceeds the
-// limit the generator must fail without overwriting any published output instead of exiting 0 with a
-// truncated schema.ts.
+import { lubanPluginRoot, lubanRoot, stageLubanWithPlugin, verifyLubanPlugin } from "./luban_plugin.mjs";
+
+// 回归 Luban/Scriban 单模板输出上限（官方默认 1,048,576 字符，TiangZ 插件代码目标显式提高到 8,388,608）：
+// 插件目标在小夹具上与官方目标逐字节相同；超过官方上限的服务端与客户端表集合必须完整生成并通过类型检查；
+// 任一目标超过插件上限时生成器必须失败且两端已发布产物都不被覆盖，而不是以 0 退出留下截断的 schema.ts。
+// Regression for the Luban/Scriban single-template output limit (1,048,576 characters by default, raised
+// explicitly to 8,388,608 by the TiangZ plugin code target): the plugin target matches the official one byte for
+// byte on a small fixture; server and client table sets beyond the official limit must generate completely and
+// type-check; when either target exceeds the plugin limit the generator must fail without overwriting any
+// published output instead of exiting 0 with a truncated schema.ts.
 
 const root = path.resolve(import.meta.dirname, "..");
-const lubanRoot = path.join(root, "tools", "third_party", "luban", "4.10.2");
 const temporary = await mkdtemp(path.join(os.tmpdir(), "tiangz-module-config-limit-"));
 const moduleRoot = path.join(temporary, "modules", "large");
 const fieldsPerBean = 40;
+const officialLimit = 1_048_576;
+const schemaTemplateDir = path.join(root, "tools", "third_party", "luban", "server-templates");
+// 超过插件上限所需的表数：去注释模板下每张夹具表约 6,200 字符，1,500 张约 930 万。
+// Tables needed to exceed the plugin limit: about 6,200 characters per fixture table without comments, ~9.3M for 1,500.
+const overflowTables = 1_500;
 
 try {
-  await writeModule(moduleRoot);
-  await writeTables(moduleRoot, 140);
+  // 插件与登记一致，且插件与生成器的上限是同一个数。 / The plugin matches its record and both limits agree.
+  assert.deepEqual(await verifyLubanPlugin(), []);
+  const pluginSource = await readFile(path.join(lubanPluginRoot, "src", "TiangZTypescriptJsonCodeTarget.cs"), "utf8");
+  assert.match(pluginSource, /public const int TemplateOutputLimit = 8_388_608;/);
+  assert.match(pluginSource, /ctx\.LimitToString = TemplateOutputLimit;/);
+  assert.match(await readFile(path.join(root, "tools", "codegen_module_game_config.mjs"), "utf8"),
+    /const lubanTemplateOutputLimit = 8_388_608;/);
 
-  // 夹具本身必须超过旧上限：官方带注释模板会把两个目标都截断。 / The fixture must exceed the old limit on both targets.
-  for (const target of ["server", "client"]) {
-    const official = runLubanOfficial(moduleRoot, target);
-    assert.ok(official.trimEnd().endsWith("..."), `official template no longer truncates the ${target} fixture`);
+  await writeModule(moduleRoot);
+  const plugin = await stageLubanWithPlugin(path.join(temporary, "staged"));
+  const official = { command: "dotnet", args: [path.join(lubanRoot, "Luban.dll")], codeTarget: "typescript-json" };
+
+  // 小夹具上插件目标与官方目标逐字节相同：官方带注释模板与 --customTemplateDir 去注释模板两种都比。
+  // On a small fixture the plugin target is byte-identical to the official one, with both template sets.
+  await writeTables(moduleRoot, 20);
+  for (const templateDir of [undefined, schemaTemplateDir]) {
+    for (const target of ["server", "client"]) {
+      const expected = runLuban(official, target, templateDir);
+      const actual = runLuban(plugin, target, templateDir);
+      const label = `${target} with the ${templateDir ? "comment-free" : "official"} template`;
+      assert.ok(expected.length > 0 && !expected.toString("utf8").trimEnd().endsWith("..."), `small fixture truncated: ${label}`);
+      assert.ok(actual.equals(expected), `plugin output differs from the official target: ${label}`);
+    }
   }
 
+  // 170 张表在去注释模板下也超过官方上限：官方目标截断，生成器（插件目标）必须完整生成。
+  // 170 tables exceed the official limit even without comments: the official target truncates, the generator must not.
+  await writeTables(moduleRoot, 170);
+  for (const target of ["server", "client"]) {
+    const truncated = runLuban(official, target, schemaTemplateDir).toString("utf8").replaceAll("\r\n", "\n");
+    assert.ok(truncated.trimEnd().endsWith("..."), `official target no longer truncates the ${target} fixture`);
+  }
   const generated = runCodegen();
   assert.equal(generated.status, 0, generated.output);
-  assert.match(generated.output, /warning: server schema\.ts has \d+ characters, \d+ left before/);
-  assert.match(generated.output, /warning: client schema\.ts has \d+ characters, \d+ left before/);
+  assert.doesNotMatch(generated.output, /warning: \S+ schema\.ts has/, "170 tables are far below 90% of the plugin limit");
   const schemaFile = path.join(moduleRoot, "src", "model", "generated", "config", "schema.ts");
   const clientSchemaFile = path.join(moduleRoot, "generated", "client", "code", "schema.ts");
   const schema = await readFile(schemaFile, "utf8");
   const clientSchema = await readFile(clientSchemaFile, "utf8");
   for (const [target, text] of [["server", schema], ["client", clientSchema]]) {
-    assert.ok(text.includes("this._TbBean139.resolve(this)"), `${target} Tables.resolve is incomplete`);
+    assert.ok(text.length > officialLimit, `${target} schema does not exceed the official limit (${text.length})`);
+    assert.ok(text.includes("this._TbBean169.resolve(this)"), `${target} Tables.resolve is incomplete`);
     assert.ok(!text.includes("/**"), `${target} schema still carries comment blocks`);
     assert.ok(!text.trimEnd().endsWith("..."), `${target} schema is truncated`);
   }
@@ -51,9 +83,9 @@ try {
   // The server manifest's sourceFingerprint follows the table definitions, so any republish changes it.
   const manifests = await readManifests();
 
-  // 只有客户端超限：服务端 140 张仍可生成，但整次生成必须失败且两端产物都不变。
-  // Only the client overflows: the 140 server tables still fit, yet the whole run must fail and keep both outputs.
-  await writeTables(moduleRoot, 140, 30);
+  // 只有客户端超过插件上限：服务端 170 张仍可生成，但整次生成必须失败且两端产物都不变。
+  // Only the client exceeds the plugin limit: the 170 server tables fit, yet the whole run must fail and keep both outputs.
+  await writeTables(moduleRoot, 170, overflowTables - 170);
   const clientOverflow = runCodegen();
   assert.notEqual(clientOverflow.status, 0, "truncated client schema was accepted");
   assert.match(clientOverflow.output, /generated client schema\.ts was truncated at \d+ characters/);
@@ -61,7 +93,7 @@ try {
   assert.equal(await readFile(clientSchemaFile, "utf8"), clientSchema, "client failure replaced the published client schema");
   assert.deepEqual(await readManifests(), manifests, "client failure republished a manifest");
 
-  await writeTables(moduleRoot, 170);
+  await writeTables(moduleRoot, overflowTables);
   const overflow = runCodegen();
   assert.notEqual(overflow.status, 0, "truncated schema was accepted");
   assert.match(overflow.output, /generated server schema\.ts was truncated at \d+ characters/);
@@ -141,14 +173,19 @@ async function writeTables(target, count, clientOnly = 0) {
   await writeFile(path.join(target, "game_config", "Defines", "large.xml"), `${xml}</module>\n`);
 }
 
-function runLubanOfficial(target, lubanTarget) {
-  const code = path.join(temporary, `official-${lubanTarget}-code`);
-  const result = spawnSync("dotnet", [path.join(lubanRoot, "Luban.dll"), "-t", lubanTarget, "-c", "typescript-json",
-    "--conf", path.join(target, "game_config", "luban.conf"), "-x", `outputCodeDir=${code}`],
-  { cwd: target, encoding: "utf8", windowsHide: true });
+// 直接运行一次 Luban（官方收录或暂存的插件），返回原始 schema.ts 字节；templateDir 非空时传 --customTemplateDir。
+// Run Luban once (vendored official or staged plugin) and return the raw schema.ts bytes.
+function runLuban(luban, lubanTarget, templateDir) {
+  const code = path.join(temporary, `out-${luban.codeTarget}-${lubanTarget}-${templateDir ? "nocomment" : "official"}`);
+  const result = spawnSync(luban.command, [...luban.args, "-t", lubanTarget, "-c", luban.codeTarget,
+    ...(templateDir ? ["--customTemplateDir", templateDir] : []),
+    "--conf", path.join(moduleRoot, "game_config", "luban.conf"), "-x", `outputCodeDir=${code}`],
+  { cwd: moduleRoot, encoding: "utf8", windowsHide: true });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  return ts.sys.readFile(path.join(code, "schema.ts")).replaceAll("\r\n", "\n");
+  const file = path.join(code, "schema.ts");
+  assert.ok(existsSync(file), `Luban wrote no schema.ts for ${lubanTarget}`);
+  return readFileSync(file);
 }
 
 function runCodegen(mode) {
