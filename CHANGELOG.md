@@ -1,5 +1,13 @@
 # 版本记录
 
+## 未发布
+
+### 变更
+
+- **模块游戏配置：Luban 单模板输出上限从 1,048,576 提高到 8,388,608 字符。** 新增 TiangZ 自己的 Luban 插件代码目标 `tiangz-typescript-json`（`tools/third_party/luban/plugins/tiangz-typescript-json`，走 Luban 官方插件机制，不改收录的 Luban 4.10.2）：继承官方 `typescript-json`，模板目录相同，只把 Scriban `TemplateContext.LimitToString` 显式设为 8,388,608。`codegen_module_game_config` 每次把收录的 Luban 复制到暂存目录再放入插件，用 `dotnet exec --additional-deps` 运行（`tools/luban_plugin.mjs`）；上限常量随之改为 8,388,608，截断与语法检查保留作兜底，90% 告警线按新上限计算。插件 DLL 预构建入库，`plugin.json` 登记哈希，`tools/build_luban_plugin.mjs` 负责重建与核对（需要 .NET 8 SDK；生成器与 CI 只需 .NET 8 Runtime）。
+- `module_game_config_limit_self_test`：插件目标与官方目标在 20 张表夹具上（官方模板与去注释模板两种）逐字节相同；170 张表（超过官方上限）两端完整生成并通过严格类型检查；只客户端或两端超过 8,388,608 时整次生成失败且两端已发布产物不变；插件与生成器的上限常量一致。原来“170 张表必须失败”的断言随上限变化改为必须成功。
+- 升级影响：低于 1,048,576 字符的现有生成物逐字节不变，`schemaFingerprint` 不变，不需要重新生成、重启 Process 或重建客户端。直接调用收录的官方 `Luban.dll` 自行生成或比对 `schema.ts` 的下游脚本，在生成物超过 1,048,576 字符后会截断；应改用 `stageLubanWithPlugin` 与 `-c tiangz-typescript-json`。
+
 ## 0.7.11 — 2026-11-27（正式版，标签 `v0.7.11`）
 
 相对 0.7.10：模块游戏配置生成器的客户端目标也改用去注释块模板；Rust 依赖安全补丁（0.7.10 的遗留）。Rust 运行时行为、协议、Stable API 导出、TypeScript 类型与客户端 SDK 不变。宿主 `--version` 变为 0.7.11，使用启动器版本核对的工程需重建宿主。

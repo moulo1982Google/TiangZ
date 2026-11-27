@@ -60,7 +60,9 @@ export async function stageLubanWithPlugin(stagingDirectory) {
       + "rebuild it with node tools/build_luban_plugin.mjs");
   }
   const staged = path.join(stagingDirectory, "luban");
-  await cp(lubanRoot, staged, { recursive: true, errorOnExist: true, force: false });
+  // dereference：Linux 发布构建把 4.10.2 换成指向镜像内收录目录的符号链接，必须复制真实文件，不能把插件写进链接目标。
+  // dereference: the Linux release builder replaces 4.10.2 with a symlink; copy real files so the plugin never lands in the link target.
+  await cp(lubanRoot, staged, { recursive: true, dereference: true, errorOnExist: true, force: false });
   const deps = path.join(staged, `${lubanPluginAssembly}.deps.json`);
   await copyFile(path.join(lubanPluginRoot, `${lubanPluginAssembly}.dll`), path.join(staged, `${lubanPluginAssembly}.dll`));
   await copyFile(path.join(lubanPluginRoot, `${lubanPluginAssembly}.deps.json`), deps);
