@@ -1,0 +1,19 @@
+{
+  "formatVersion": 1,
+  "codeTarget": "tiangz-typescript-json",
+  "assembly": "Luban.TiangZ",
+  "lubanVersion": "4.10.2",
+  "dll": {
+    "file": "Luban.TiangZ.dll",
+    "sha256": "c0b637ab053a1fa9dc56800abe8aa44580b63c3104f2d3afaaeeea6ffc9408cf",
+    "bytes": 4096
+  },
+  "sources": {
+    "Luban.TiangZ.deps.json": "b268ae084e4d5521657909921b472dc0719bb91884bca0ee46270a67659437a5",
+    "src/Luban.TiangZ.csproj": "97835eb686f294efafc049791f2fd6a99ca38078d865f6a1becb76e59250b5ff",
+    "src/TiangZTypescriptJsonCodeTarget.cs": "a1496328483492569d03ca763f5c4b3802b1b8ea13777051858e3d174ab1ac2a"
+  },
+  "builtWith": {
+    "dotnetSdk": "8.0.428"
+  }
+}
