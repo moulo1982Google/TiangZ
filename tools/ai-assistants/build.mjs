@@ -18,7 +18,7 @@ const reference = contract.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, target
   return `${label}（在 TiangZ 仓库读取 ${path.relative(engine, resolved).replaceAll('\\', '/')}${anchor ? '#' + anchor : ''}）`;
 });
 const files = new Map();
-for (const flavor of ['codex', 'claude']) {
+for (const flavor of ['codex', 'claude', 'antigravity']) {
   const root = `${flavor}/tiangz-game-backend`;
   files.set(`${root}/SKILL.md`, skill);
   files.set(`${root}/references/development-contract.md`, reference);
@@ -46,4 +46,4 @@ if (args.includes('--workspace')) {
     put(path.join(root, 'references/development-contract.md'), reference);
   }
 }
-console.log(`${check ? 'Checked' : 'Generated'} Codex/Claude skills and Cindy source: ${output}`);
+console.log(`${check ? 'Checked' : 'Generated'} Codex/Claude/Antigravity skills and Cindy source: ${output}`);

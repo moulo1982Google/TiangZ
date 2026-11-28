@@ -49,7 +49,7 @@ for (const archetype of ['item', 'buff', 'quest', 'achievement', 'numeric', 'cus
 }
 assert.equal(manifest.tools.length, 4);
 assert.ok(!manifest.fs && !manifest.network && !manifest.node && !manifest.skill);
-for (const flavor of ['codex', 'claude']) {
+for (const flavor of ['codex', 'claude', 'antigravity']) {
   const skill = fs.readFileSync(path.join(root, flavor, 'tiangz-game-backend/SKILL.md'), 'utf8');
   assert.match(skill, /^---\r?\nname: tiangz-game-backend\r?\ndescription: "[^\r\n]+"\r?\n---/);
   const ref = fs.readFileSync(path.join(root, flavor, 'tiangz-game-backend/references/development-contract.md'), 'utf8');

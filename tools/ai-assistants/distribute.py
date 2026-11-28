@@ -15,10 +15,14 @@ def prepare(repository: Path, developer_tools: Path) -> dict[str, bytes]:
     subprocess.run(["node", str(engine / "tools/ai-assistants/build.mjs"), "--check"], check=True)
     generated = engine / "dist/ai-assistants"
     ghost = json.loads((generated / "cindy/ghost.json").read_text(encoding="utf-8"))
-    for name in [".codex-plugin", ".claude-plugin"]:
-        manifest = json.loads((repository / "tiangz-game-backend" / name / "plugin.json").read_text(encoding="utf-8"))
+    for label, manifest_path in [
+        (".codex-plugin", repository / "tiangz-game-backend/.codex-plugin/plugin.json"),
+        (".claude-plugin", repository / "tiangz-game-backend/.claude-plugin/plugin.json"),
+        ("tiangz-game-backend-antigravity", repository / "tiangz-game-backend-antigravity/plugin.json"),
+    ]:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest["name"] != ghost["id"] or manifest["version"] != ghost["version"]:
-            raise ValueError(f"distribution identity differs from generated Cindy manifest: {name}")
+            raise ValueError(f"distribution identity differs from generated Cindy manifest: {label}")
     version = ghost["version"]
     if not version or any(character not in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-" for character in version):
         raise ValueError("invalid plugin version for archive filename")
@@ -27,16 +31,21 @@ def prepare(repository: Path, developer_tools: Path) -> dict[str, bytes]:
     identity = json.loads((developer_tools / "dist/tiangz-design-mcp.build-info.json").read_text(encoding="utf-8"))
     if core_package["name"] != "@tiangz/developer-tools-core" or identity["package"] != core_package["name"] or identity["version"] != core_package["version"]:
         raise ValueError("MCP build identity differs from Developer Core package")
+    mcp_destinations = ["tiangz-game-backend/mcp", "tiangz-game-backend-antigravity/mcp"]
     for name, hash_key in [("tiangz-design-mcp.cjs", "bundleSha256"), ("tiangz-design-mcp.NOTICES.txt", "noticesSha256")]:
         content = (developer_tools / "dist" / name).read_bytes()
         if hashlib.sha256(content).hexdigest() != identity[hash_key]:
             raise ValueError(f"MCP build hash differs: {name}")
-        files[f"tiangz-game-backend/mcp/{name}"] = content
+        for mcp_dir in mcp_destinations:
+            files[f"{mcp_dir}/{name}"] = content
     for source, destination in [("dist/tiangz-design-mcp.build-info.json", "build-info.json"), ("LICENSE", "LICENSE"), ("NOTICE", "NOTICE")]:
-        files[f"tiangz-game-backend/mcp/{destination}"] = (developer_tools / source).read_bytes()
+        content = (developer_tools / source).read_bytes()
+        for mcp_dir in mcp_destinations:
+            files[f"{mcp_dir}/{destination}"] = content
     for flavor, destination in [
         ("codex", "tiangz-game-backend/skills/tiangz-game-backend"),
         ("claude", "claude/tiangz-game-backend"),
+        ("antigravity", "tiangz-game-backend-antigravity/skills/tiangz-game-backend"),
     ]:
         for relative in ["SKILL.md", "references/development-contract.md"]:
             files[f"{destination}/{relative}"] = (generated / flavor / "tiangz-game-backend" / relative).read_bytes()
