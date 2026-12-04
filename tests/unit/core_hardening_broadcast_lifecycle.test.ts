@@ -365,6 +365,53 @@ describe("T-P1-1 BroadcastHub synchronous throw and callback isolation", () => {
     }
   });
 
+  test("F-08(b): multi-sub-batch async rejection also keeps channel inFlight until sibling sends settle", async () => {
+    const capture = captureHostLogs();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const subBatch0 = deferred();
+    const dispatchedIds: number[] = [];
+    let sendCalls = 0;
+    const transport: BroadcastTransport = {
+      Send: (_audience, frame) => {
+        sendCalls += 1;
+        dispatchedIds.push(frame[2]!);
+        if (sendCalls === 1) return subBatch0.promise;
+        if (sendCalls === 2) return Promise.reject(new Error("sub-batch 1 async reject"));
+        return Promise.resolve();
+      },
+    };
+    const hub = new BroadcastHub(transport);
+
+    try {
+      const p1 = hub.PublishEncodedLatestBatches("map-order-async", "Snapshot.Order", [
+        { audience: audienceA, frame: new Uint8Array([0x10, 0x20, 1]), itemCount: 1 },
+        { audience: audienceA, frame: new Uint8Array([0x10, 0x20, 2]), itemCount: 1 },
+      ]);
+      const p2 = hub.PublishEncodedLatestBatches("map-order-async", "Snapshot.Order", [
+        { audience: audienceA, frame: new Uint8Array([0x10, 0x20, 3]), itemCount: 1 },
+      ]);
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      expect(dispatchedIds).toEqual([1, 2]);
+      expect(hub.Snapshot().inFlight).toBe(1);
+
+      subBatch0.resolve();
+      await expect(p1).rejects.toThrow("sub-batch 1 async reject");
+      await expect(p2).resolves.toBeUndefined();
+      expect(dispatchedIds).toEqual([1, 2, 3]);
+      expect(hub.Snapshot().inFlight).toBe(0);
+      expect(hub.Snapshot().broadcastFailures).toBe(1);
+      expect(hub.Snapshot().broadcastsCompleted).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      hub.Dispose();
+      capture.restore();
+    }
+  });
+
   test("F-08(c): Promise.reject() with undefined reason fails callers and increments broadcastFailures in both complete paths", async () => {
     const capture = captureHostLogs();
     const reported: Array<{ name: string; error: unknown }> = [];

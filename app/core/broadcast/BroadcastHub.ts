@@ -876,7 +876,10 @@ export class BroadcastHub {
           for (const batch of job.batches!) {
             sends.push(this.transport.Send(batch.audience, batch.frame, "latest"));
           }
-          delivery = Promise.all(sends).then(() => undefined);
+          delivery = Promise.all(sends).then(
+            () => undefined,
+            (error) => Promise.allSettled(sends).then(() => Promise.reject(error)),
+          );
         } catch (error) {
           if (sends.length === 0) throw error;
           // 已有子批次在途时等待其全部落定再释放频道，防止后续快照超车破坏同一 Gate 顺序。
