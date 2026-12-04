@@ -135,7 +135,7 @@ impl RuntimeScheduling {
 #[derive(Debug)]
 pub(crate) enum ProcessEvent {
     Frame {
-        backing_reservation: Option<crate::host::event_admission::EventReservation>,
+        backing_reservation: Option<crate::host::event_admission::DataEventReservation>,
         control_reservation: Option<control_ingress::ControlReservation>,
         scene_index: u32,
         connection_id: u64,
@@ -153,7 +153,7 @@ pub(crate) enum ProcessEvent {
     /// One request from a Scene HTTP port; `request_id` comes from the HTTP reply table (not the
     /// connection-id space) and the reply returns through `op_host_http_respond`.
     HttpRequest {
-        backing_reservation: Option<crate::host::event_admission::EventReservation>,
+        backing_reservation: Option<crate::host::event_admission::DataEventReservation>,
         scene_index: u32,
         request_id: u64,
         payload: Bytes,
@@ -217,15 +217,17 @@ impl ProcessEvent {
                 backing_reservation,
                 ..
             }
-            | Self::Disconnect {
-                backing_reservation,
-                ..
-            }
             | Self::HttpRequest {
                 backing_reservation,
                 ..
+            } => backing_reservation.take().map(Into::into),
+            Self::Disconnect {
+                backing_reservation,
+                ..
             } => backing_reservation.take(),
-            Self::HostSceneCompletion(completion) => completion.backing_reservation.take(),
+            Self::HostSceneCompletion(completion) => {
+                completion.backing_reservation.take().map(Into::into)
+            }
             Self::Shutdown => None,
         }
     }
@@ -1491,8 +1493,7 @@ fn run_process_runtime(
     let mut pending_reload: Option<(PathBuf, Instant, tokio::sync::oneshot::Sender<_>)> = None;
     let runtime_bundles = Arc::new(runtime_bundles);
     let mut preparing: Option<thread::JoinHandle<Result<PreparedHotfix>>> = None;
-    let mut prepared: Option<PreparedHotfix> = None;
-    let mut drain_started: Option<Instant> = None;
+    let mut prepared: Option<(PreparedHotfix, Instant)> = None;
     let mut deferred_control = VecDeque::new();
     let mut pause_overflow = false;
     // 连接写队列暂满时的出站暂存，超过写期限无进展才关闭。 / Outbound spill for momentarily full write queues.
@@ -1534,19 +1535,13 @@ fn run_process_runtime(
             }
         }
 
-        if preparing
-            .as_ref()
-            .is_some_and(|worker| worker.is_finished())
-        {
-            let result = preparing
-                .take()
-                .unwrap()
+        if let Some(worker) = preparing.take_if(|worker| worker.is_finished()) {
+            let result = worker
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Hotfix preflight worker panicked")));
             match result {
                 Ok(candidate) => {
-                    prepared = Some(candidate);
-                    drain_started = Some(Instant::now());
+                    prepared = Some((candidate, Instant::now()));
                     tracing::info!(target: "tiangz::hotfix", "Hotfix ingress pause started");
                 }
                 Err(error) => {
@@ -1563,7 +1558,9 @@ fn run_process_runtime(
         let drain_budget = hotfix_reload_timeout
             .saturating_sub(Duration::from_millis(100).min(hotfix_reload_timeout / 10));
         if (pause_overflow
-            || drain_started.is_some_and(|started| started.elapsed() >= drain_budget)
+            || prepared
+                .as_ref()
+                .is_some_and(|(_, started)| started.elapsed() >= drain_budget)
             || (preparing.is_none()
                 && pending_reload
                     .as_ref()
@@ -1577,9 +1574,10 @@ fn run_process_runtime(
             } else {
                 "drain deadline exceeded"
             };
-            let pause_ms = drain_started.map(elapsed_ms).unwrap_or_default();
-            prepared = None;
-            drain_started = None;
+            let pause_ms = prepared
+                .take()
+                .map(|(_, started)| elapsed_ms(started))
+                .unwrap_or_default();
             pause_overflow = false;
             tracing::warn!(target: "tiangz::hotfix", reason, pause_ms, pending_async, pending_ingress, deferred_requests = deferred_control.len(), "Hotfix ingress pause aborted; previous release resumed");
             health_state.record_hotfix_failure();
@@ -1602,15 +1600,16 @@ fn run_process_runtime(
                 .pending()
                 == 0
             && let Some((_, requested_at, response)) = pending_reload.take()
+            && let Some((candidate, drain_started)) = prepared.take()
         {
             let next_generation = active_generation + 1;
             let result = execute_hotfix_reload(
-                prepared.take().unwrap(),
+                candidate,
                 &js_event_loop,
                 &mut runtime,
                 &entrypoints,
                 requested_at,
-                drain_started.take().unwrap(),
+                drain_started,
                 next_generation,
             );
             tracing::info!(target: "tiangz::hotfix", success = result.is_ok(), "Hotfix ingress resumed");
@@ -1655,7 +1654,7 @@ fn run_process_runtime(
         let batch_capacity = scheduling.batch_capacity(queue_stats.depth.load(Ordering::Relaxed));
         // 内部RPC请求也可能是新业务；暂存有界请求，完成通知仍走控制通道。
         // Inner RPC requests can start new business too; defer them boundedly while completions flow.
-        if drain_started.is_none() {
+        if prepared.is_none() {
             while events.len() < batch_capacity as u32 {
                 let Some(event) = deferred_control.pop_front() else {
                     break;
@@ -1667,7 +1666,7 @@ fn run_process_runtime(
                 }
             }
         }
-        if pending_ingress || drain_started.is_some() {
+        if pending_ingress || prepared.is_some() {
             // TS still has data ingress queued. Keep the control lane flowing so Probe,
             // disconnect, and completion responses cannot be rejected behind a data backlog.
             // Bound reinjection so the TS pump retains capacity to drain its existing queue.
@@ -1675,7 +1674,7 @@ fn run_process_runtime(
             while !batch_full && events.len() < control_capacity as u32 {
                 match event_rx.try_recv_control() {
                     Ok(event) => {
-                        if drain_started.is_some() && matches!(&event, ProcessEvent::Frame { .. }) {
+                        if prepared.is_some() && matches!(&event, ProcessEvent::Frame { .. }) {
                             queue_stats.dequeue(event.kind(), event.ingress_class());
                             deferred_control.push_back(event);
                             if deferred_control.len() >= MAX_PENDING_INGRESS_CONTROL_EVENTS {
@@ -1716,7 +1715,7 @@ fn run_process_runtime(
             .coalesce_deadline(queue_stats.depth.load(Ordering::Relaxed) + events.len() as usize);
         while !batch_full
             && !pending_ingress
-            && drain_started.is_none()
+            && prepared.is_none()
             && !shutdown_requested
             && events.len() < batch_capacity as u32
         {
@@ -1755,7 +1754,7 @@ fn run_process_runtime(
             &mut last_process_cpu_time_ms,
             &mut last_resource_sample_at,
             &health_state,
-            drain_started.is_some(),
+            prepared.is_some(),
             &mut spills,
         )?;
         if shutdown_requested {
@@ -2059,7 +2058,7 @@ fn close_requested_connections(
     connection_ids.sort_unstable();
     connection_ids.dedup();
 
-    let mut writers = writers.lock().expect("connection writer map poisoned");
+    let mut writers = writers.lock().unwrap_or_else(|error| error.into_inner());
     for connection_id in connection_ids {
         if spills.defer_close(connection_id) {
             continue;
@@ -2071,7 +2070,7 @@ fn close_requested_connections(
 }
 
 fn shutdown_all_connections(writers: &ConnectionWriters) {
-    let mut writers = writers.lock().expect("connection writer map poisoned");
+    let mut writers = writers.lock().unwrap_or_else(|error| error.into_inner());
     for (_, writer) in writers.drain() {
         let _ = writer.shutdown_tx.send(true);
     }
@@ -2166,7 +2165,7 @@ fn flush_outbound(
         return Ok(());
     }
 
-    let mut writers = writers.lock().expect("connection writer map poisoned");
+    let mut writers = writers.lock().unwrap_or_else(|error| error.into_inner());
     // 先补交上一轮暂存的帧，后续新帧排在其后。 / Re-offer earlier spills first; new frames follow them.
     let retry = spills.retry(&writers);
     let mut failed_connections: HashMap<u64, ConnectionQueueError> =

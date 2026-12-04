@@ -91,8 +91,8 @@ async fn inner_writer_releases_successful_batch_while_connection_remains_idle() 
 #[tokio::test]
 async fn inner_writer_deadline_releases_blocked_and_queued_frames() {
     let (session, _peer, mut event_rx) = bounded_session(19);
-    let budget = BufferBudget::new(2 * MAX_FRAME_LEN);
-    let frame = vec![4; MAX_FRAME_LEN];
+    let budget = BufferBudget::new(2 * MAX_SCENE_FRAME_LEN);
+    let frame = vec![4; MAX_SCENE_FRAME_LEN];
     for _ in 0..2 {
         session
             .call_outbound_tx
@@ -126,8 +126,8 @@ async fn dropping_inner_session_cancels_a_partial_write_and_returns_all_reservat
         .iter()
         .map(|task| task.abort_handle())
         .collect::<Vec<_>>();
-    let budget = BufferBudget::new(2 * MAX_FRAME_LEN);
-    let frame = vec![6; MAX_FRAME_LEN];
+    let budget = BufferBudget::new(2 * MAX_SCENE_FRAME_LEN);
+    let frame = vec![6; MAX_SCENE_FRAME_LEN];
     for _ in 0..2 {
         session
             .send_outbound_tx
@@ -143,7 +143,7 @@ async fn dropping_inner_session_cancels_a_partial_write_and_returns_all_reservat
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(u32::from_be_bytes(header), MAX_FRAME_LEN as u32);
+    assert_eq!(u32::from_be_bytes(header), MAX_SCENE_FRAME_LEN as u32);
     assert!(budget.snapshot().used_bytes > 0);
     drop(session);
     released(&budget).await;

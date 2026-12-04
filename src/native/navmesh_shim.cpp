@@ -14,8 +14,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -60,19 +62,27 @@ struct WalkableMeshProcess final : dtTileCacheMeshProcess {
     }
 };
 
-void set_error(char* target, size_t capacity, const std::string& message) {
+void set_error(char* target, size_t capacity, std::string_view message) noexcept {
     if (target == nullptr || capacity == 0) return;
     const size_t length = std::min(capacity - 1, message.size());
-    std::memcpy(target, message.data(), length);
+    if (length > 0) {
+        std::memcpy(target, message.data(), length);
+    }
     target[length] = '\0';
+}
+
+void set_exception_error(char* target, size_t capacity, const std::exception& exception,
+                         std::string_view fallback) noexcept {
+    const char* detail = exception.what();
+    if (detail != nullptr && detail[0] != '\0') {
+        set_error(target, capacity, detail);
+    } else {
+        set_error(target, capacity, fallback);
+    }
 }
 
 void write_u32(std::vector<uint8_t>& output, uint32_t value) {
     for (int shift = 0; shift < 32; shift += 8) output.push_back(static_cast<uint8_t>(value >> shift));
-}
-
-void write_u64(std::vector<uint8_t>& output, uint64_t value) {
-    for (int shift = 0; shift < 64; shift += 8) output.push_back(static_cast<uint8_t>(value >> shift));
 }
 
 void write_f32(std::vector<uint8_t>& output, float value) {
@@ -91,19 +101,16 @@ bool read_u32(const uint8_t*& cursor, const uint8_t* end, uint32_t& value) {
     return true;
 }
 
-bool read_u64(const uint8_t*& cursor, const uint8_t* end, uint64_t& value) {
-    if (static_cast<size_t>(end - cursor) < 8) return false;
-    value = 0;
-    for (int shift = 0; shift < 64; shift += 8) value |= static_cast<uint64_t>(*cursor++) << shift;
-    return true;
-}
-
 bool read_f32(const uint8_t*& cursor, const uint8_t* end, float& value) {
     uint32_t bits = 0;
     if (!read_u32(cursor, end, bits)) return false;
     std::memcpy(&value, &bits, sizeof(value));
     return true;
 }
+
+struct DtFreeDeleter {
+    void operator()(unsigned char* ptr) const noexcept { dtFree(ptr); }
+};
 
 struct TileBuildData {
     rcHeightfield* solid = nullptr;
@@ -125,8 +132,6 @@ bool build_tile_layers(
     rcContext& context,
     const float* vertices,
     int vertex_count,
-    const int* indices,
-    int triangle_count,
     const rcChunkyTriMesh& chunky_mesh,
     const TzNavBuildConfig& input,
     int tile_x,
@@ -176,9 +181,9 @@ bool build_tile_layers(
     if (chunk_count == 0) return true;
     std::vector<unsigned char> triangle_areas(static_cast<size_t>(chunky_mesh.maxTrisPerChunk));
     for (int chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
-        const rcChunkyTriMeshNode& node = chunky_mesh.nodes[chunk_ids[chunk_index]];
+        const rcChunkyTriMeshNode& node = chunky_mesh.nodes[chunk_ids[static_cast<size_t>(chunk_index)]];
         const int* chunk_triangles = &chunky_mesh.tris[node.i * 3];
-        std::fill(triangle_areas.begin(), triangle_areas.begin() + node.n, 0);
+        std::fill(triangle_areas.begin(), triangle_areas.begin() + node.n, static_cast<unsigned char>(0));
         rcMarkWalkableTriangles(&context, config.walkableSlopeAngle, vertices, vertex_count,
                                 chunk_triangles, node.n, triangle_areas.data());
         if (!rcRasterizeTriangles(&context, vertices, vertex_count, chunk_triangles,
@@ -232,17 +237,17 @@ bool build_tile_layers(
         header.maxy = static_cast<unsigned char>(layer.maxy);
         header.hmin = static_cast<unsigned short>(layer.hmin);
         header.hmax = static_cast<unsigned short>(layer.hmax);
-        unsigned char* layer_data = nullptr;
+        unsigned char* raw_layer_data = nullptr;
         int layer_size = 0;
         if (dtStatusFailed(dtBuildTileCacheLayer(&compressor, &header, layer.heights,
                                                  layer.areas, layer.cons,
-                                                 &layer_data, &layer_size))) {
-            dtFree(layer_data);
+                                                 &raw_layer_data, &layer_size))) {
+            dtFree(raw_layer_data);
             error = "Detour TileCache高度层生成失败 / failed to build Detour TileCache layer";
             return false;
         }
-        output.push_back({std::vector<uint8_t>(layer_data, layer_data + layer_size)});
-        dtFree(layer_data);
+        std::unique_ptr<unsigned char, DtFreeDeleter> layer_data(raw_layer_data);
+        output.push_back({std::vector<uint8_t>(layer_data.get(), layer_data.get() + layer_size)});
     }
     return true;
 }
@@ -413,7 +418,7 @@ extern "C" int32_t tz_navmesh_build(
                     bounds_max[1],
                     bounds_min[2] + (tile_y + 1) * tile_world_size,
                 };
-                if (!build_tile_layers(context, vertices, vertex_count, indices, triangle_count,
+                if (!build_tile_layers(context, vertices, vertex_count,
                                        chunky_mesh, *config, tile_x, tile_y, tile_min, tile_max,
                                        asset.layers, build_error)) {
                     set_error(error, error_capacity, build_error);
@@ -432,8 +437,8 @@ extern "C" int32_t tz_navmesh_build(
         rcVcopy(asset.nav.orig, bounds_min);
         asset.nav.tileWidth = config->tile_size * config->cell_size;
         asset.nav.tileHeight = config->tile_size * config->cell_size;
-        asset.nav.maxTiles = 1 << tile_bits;
-        asset.nav.maxPolys = 1 << poly_bits;
+        asset.nav.maxTiles = static_cast<int>(1u << tile_bits);
+        asset.nav.maxPolys = static_cast<int>(1u << poly_bits);
         rcVcopy(asset.cache.orig, bounds_min);
         asset.cache.cs = config->cell_size;
         asset.cache.ch = config->cell_height;
@@ -457,7 +462,9 @@ extern "C" int32_t tz_navmesh_build(
         output->len = bytes.size();
         return 1;
     } catch (const std::exception& exception) {
-        set_error(error, error_capacity, exception.what());
+        set_exception_error(
+            error, error_capacity, exception,
+            "NavMesh 烘焙发生异常 / NavMesh build threw an exception");
         return 0;
     } catch (...) {
         set_error(error, error_capacity, "NavMesh 烘焙发生未知错误 / unknown NavMesh build failure");
@@ -470,23 +477,36 @@ extern "C" void tz_navmesh_bytes_free(TzNavBytes bytes) {
 }
 
 extern "C" TzNavMesh* tz_navmesh_load(const uint8_t* data, size_t len, char* error, size_t error_capacity) {
-    std::string load_error;
-    NavAssetData asset;
-    if (!deserialize_asset(data, len, asset, load_error)) {
-        set_error(error, error_capacity, load_error);
+    try {
+        std::string load_error;
+        NavAssetData asset;
+        if (!deserialize_asset(data, len, asset, load_error)) {
+            set_error(error, error_capacity, load_error);
+            return nullptr;
+        }
+        TzNavMesh* result = new (std::nothrow) TzNavMesh();
+        if (result == nullptr) {
+            set_error(error, error_capacity, "NavMesh 句柄分配失败 / failed to allocate NavMesh handle");
+            return nullptr;
+        }
+        result->asset = std::move(asset);
+        return result;
+    } catch (const std::exception& exception) {
+        set_exception_error(
+            error, error_capacity, exception,
+            "NavMesh 资源装载发生异常 / NavMesh load threw an exception");
+        return nullptr;
+    } catch (...) {
+        set_error(error, error_capacity, "NavMesh 资源装载发生未知错误 / unknown NavMesh load failure");
         return nullptr;
     }
-    TzNavMesh* result = new (std::nothrow) TzNavMesh();
-    if (result == nullptr) {
-        set_error(error, error_capacity, "NavMesh 句柄分配失败 / failed to allocate NavMesh handle");
-        return nullptr;
-    }
-    result->asset = std::move(asset);
-    return result;
 }
 
 extern "C" void tz_navmesh_free(TzNavMesh* mesh) {
-    delete mesh;
+    try {
+        delete mesh;
+    } catch (...) {
+    }
 }
 
 extern "C" TzNavQuery* tz_navmesh_query_create(
@@ -497,55 +517,64 @@ extern "C" TzNavQuery* tz_navmesh_query_create(
         set_error(error, error_capacity, "NavMesh资产无效 / invalid NavMesh asset");
         return nullptr;
     }
-    TzNavQuery* result = new (std::nothrow) TzNavQuery();
-    if (result == nullptr) {
-        set_error(error, error_capacity, "NavMesh查询上下文分配失败 / failed to allocate NavMesh query context");
-        return nullptr;
-    }
-    result->mesh = dtAllocNavMesh();
-    result->tile_cache = dtAllocTileCache();
-    result->query = dtAllocNavMeshQuery();
-    result->agent_radius = std::max(0.0f, mesh->asset.cache.walkableRadius);
-    if (result->mesh == nullptr || result->tile_cache == nullptr || result->query == nullptr ||
-        dtStatusFailed(result->mesh->init(&mesh->asset.nav)) ||
-        dtStatusFailed(result->tile_cache->init(&mesh->asset.cache, &result->allocator,
-                                                &result->compressor, &result->mesh_process))) {
-        delete result;
-        set_error(error, error_capacity, "MapInstance动态NavMesh初始化失败 / failed to initialize instance NavMesh");
-        return nullptr;
-    }
-    for (const CompressedLayer& source : mesh->asset.layers) {
-        unsigned char* data = static_cast<unsigned char*>(dtAlloc(source.bytes.size(), DT_ALLOC_PERM));
-        if (data == nullptr) {
-            delete result;
-            set_error(error, error_capacity, "TileCache高度层内存分配失败 / failed to allocate TileCache layer");
+    try {
+        std::unique_ptr<TzNavQuery> result(new (std::nothrow) TzNavQuery());
+        if (!result) {
+            set_error(error, error_capacity, "NavMesh查询上下文分配失败 / failed to allocate NavMesh query context");
             return nullptr;
         }
-        std::memcpy(data, source.bytes.data(), source.bytes.size());
-        dtCompressedTileRef tile_ref = 0;
-        if (dtStatusFailed(result->tile_cache->addTile(
-                data, static_cast<int>(source.bytes.size()), DT_COMPRESSEDTILE_FREE_DATA, &tile_ref))) {
-            dtFree(data);
-            delete result;
-            set_error(error, error_capacity, "MapInstance Tile装载失败 / failed to add instance TileCache layer");
+        result->mesh = dtAllocNavMesh();
+        result->tile_cache = dtAllocTileCache();
+        result->query = dtAllocNavMeshQuery();
+        result->agent_radius = std::max(0.0f, mesh->asset.cache.walkableRadius);
+        if (result->mesh == nullptr || result->tile_cache == nullptr || result->query == nullptr ||
+            dtStatusFailed(result->mesh->init(&mesh->asset.nav)) ||
+            dtStatusFailed(result->tile_cache->init(&mesh->asset.cache, &result->allocator,
+                                                    &result->compressor, &result->mesh_process))) {
+            set_error(error, error_capacity, "MapInstance动态NavMesh初始化失败 / failed to initialize instance NavMesh");
             return nullptr;
         }
-        if (dtStatusFailed(result->tile_cache->buildNavMeshTile(tile_ref, result->mesh))) {
-            delete result;
-            set_error(error, error_capacity, "MapInstance Tile构建失败 / failed to build instance NavMesh tile");
+        for (const CompressedLayer& source : mesh->asset.layers) {
+            std::unique_ptr<unsigned char, DtFreeDeleter> data(
+                static_cast<unsigned char*>(dtAlloc(source.bytes.size(), DT_ALLOC_PERM)));
+            if (!data) {
+                set_error(error, error_capacity, "TileCache高度层内存分配失败 / failed to allocate TileCache layer");
+                return nullptr;
+            }
+            std::memcpy(data.get(), source.bytes.data(), source.bytes.size());
+            dtCompressedTileRef tile_ref = 0;
+            if (dtStatusFailed(result->tile_cache->addTile(
+                    data.get(), static_cast<int>(source.bytes.size()), DT_COMPRESSEDTILE_FREE_DATA, &tile_ref))) {
+                set_error(error, error_capacity, "MapInstance Tile装载失败 / failed to add instance TileCache layer");
+                return nullptr;
+            }
+            data.release();
+            if (dtStatusFailed(result->tile_cache->buildNavMeshTile(tile_ref, result->mesh))) {
+                set_error(error, error_capacity, "MapInstance Tile构建失败 / failed to build instance NavMesh tile");
+                return nullptr;
+            }
+        }
+        if (dtStatusFailed(result->query->init(result->mesh, 4096))) {
+            set_error(error, error_capacity, "NavMesh查询器初始化失败 / failed to initialize NavMesh query");
             return nullptr;
         }
-    }
-    if (dtStatusFailed(result->query->init(result->mesh, 4096))) {
-        delete result;
-        set_error(error, error_capacity, "NavMesh查询器初始化失败 / failed to initialize NavMesh query");
+        return result.release();
+    } catch (const std::exception& exception) {
+        set_exception_error(
+            error, error_capacity, exception,
+            "NavMesh 查询上下文创建发生异常 / NavMesh query creation threw an exception");
+        return nullptr;
+    } catch (...) {
+        set_error(error, error_capacity, "NavMesh 查询上下文创建发生未知错误 / unknown NavMesh query creation failure");
         return nullptr;
     }
-    return result;
 }
 
 extern "C" void tz_navmesh_query_free(TzNavQuery* query) {
-    delete query;
+    try {
+        delete query;
+    } catch (...) {
+    }
 }
 
 extern "C" int32_t tz_navmesh_project(
@@ -554,11 +583,15 @@ extern "C" int32_t tz_navmesh_project(
     const float* half_extents,
     float* projected) {
     if (query == nullptr || point == nullptr || half_extents == nullptr || projected == nullptr) return 0;
-    dtQueryFilter filter;
-    filter.setIncludeFlags(kWalkFlag);
-    dtPolyRef reference = 0;
-    const dtStatus status = query->query->findNearestPoly(point, half_extents, &filter, &reference, projected);
-    return dtStatusSucceed(status) && reference != 0 ? 1 : 0;
+    try {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kWalkFlag);
+        dtPolyRef reference = 0;
+        const dtStatus status = query->query->findNearestPoly(point, half_extents, &filter, &reference, projected);
+        return dtStatusSucceed(status) && reference != 0 ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" int32_t tz_navmesh_find_path(
@@ -571,32 +604,36 @@ extern "C" int32_t tz_navmesh_find_path(
     int32_t* point_count) {
     if (query == nullptr || start == nullptr || end == nullptr || half_extents == nullptr ||
         points == nullptr || point_count == nullptr || max_points <= 0) return 0;
-    dtQueryFilter filter;
-    filter.setIncludeFlags(kWalkFlag);
-    dtPolyRef start_ref = 0;
-    dtPolyRef end_ref = 0;
-    float nearest_start[3];
-    float nearest_end[3];
-    if (dtStatusFailed(query->query->findNearestPoly(start, half_extents, &filter, &start_ref, nearest_start)) ||
-        dtStatusFailed(query->query->findNearestPoly(end, half_extents, &filter, &end_ref, nearest_end)) ||
-        start_ref == 0 || end_ref == 0) return 0;
+    try {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kWalkFlag);
+        dtPolyRef start_ref = 0;
+        dtPolyRef end_ref = 0;
+        float nearest_start[3];
+        float nearest_end[3];
+        if (dtStatusFailed(query->query->findNearestPoly(start, half_extents, &filter, &start_ref, nearest_start)) ||
+            dtStatusFailed(query->query->findNearestPoly(end, half_extents, &filter, &end_ref, nearest_end)) ||
+            start_ref == 0 || end_ref == 0) return 0;
 
-    std::vector<dtPolyRef> corridor(256);
-    int corridor_count = 0;
-    if (dtStatusFailed(query->query->findPath(start_ref, end_ref, nearest_start, nearest_end, &filter,
-                                             corridor.data(), &corridor_count, static_cast<int>(corridor.size()))) ||
-        corridor_count == 0) return 0;
-    if (corridor[corridor_count - 1] != end_ref) {
-        query->query->closestPointOnPoly(corridor[corridor_count - 1], nearest_end, nearest_end, nullptr);
-    }
-    std::vector<unsigned char> flags(static_cast<size_t>(max_points));
-    int straight_count = 0;
-    if (dtStatusFailed(query->query->findStraightPath(nearest_start, nearest_end, corridor.data(), corridor_count,
-                                                     points, flags.data(), nullptr, &straight_count, max_points))) {
+        constexpr int kMaxCorridor = 256;
+        dtPolyRef corridor[kMaxCorridor];
+        int corridor_count = 0;
+        if (dtStatusFailed(query->query->findPath(start_ref, end_ref, nearest_start, nearest_end, &filter,
+                                                 corridor, &corridor_count, kMaxCorridor)) ||
+            corridor_count == 0) return 0;
+        if (corridor[corridor_count - 1] != end_ref) {
+            query->query->closestPointOnPoly(corridor[corridor_count - 1], nearest_end, nearest_end, nullptr);
+        }
+        int straight_count = 0;
+        if (dtStatusFailed(query->query->findStraightPath(nearest_start, nearest_end, corridor, corridor_count,
+                                                         points, nullptr, nullptr, &straight_count, max_points))) {
+            return 0;
+        }
+        *point_count = straight_count;
+        return straight_count > 0 ? 1 : 0;
+    } catch (...) {
         return 0;
     }
-    *point_count = straight_count;
-    return straight_count > 0 ? 1 : 0;
 }
 
 extern "C" int32_t tz_navmesh_move_along_surface(
@@ -609,29 +646,33 @@ extern "C" int32_t tz_navmesh_move_along_surface(
     uint64_t* result_ref_value) {
     if (query == nullptr || start == nullptr || end == nullptr || half_extents == nullptr ||
         result == nullptr || result_ref_value == nullptr) return 0;
-    dtQueryFilter filter;
-    filter.setIncludeFlags(kWalkFlag);
-    dtPolyRef start_ref = static_cast<dtPolyRef>(start_ref_value);
-    float nearest_start[3] = {start[0], start[1], start[2]};
-    if (start_ref == 0 || !query->query->isValidPolyRef(start_ref, &filter)) {
-        if (dtStatusFailed(query->query->findNearestPoly(
-                start, half_extents, &filter, &start_ref, nearest_start)) || start_ref == 0) {
+    try {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kWalkFlag);
+        dtPolyRef start_ref = static_cast<dtPolyRef>(start_ref_value);
+        float nearest_start[3] = {start[0], start[1], start[2]};
+        if (start_ref == 0 || !query->query->isValidPolyRef(start_ref, &filter)) {
+            if (dtStatusFailed(query->query->findNearestPoly(
+                    start, half_extents, &filter, &start_ref, nearest_start)) || start_ref == 0) {
+                return 0;
+            }
+        }
+        dtPolyRef visited[32];
+        int visited_count = 0;
+        if (dtStatusFailed(query->query->moveAlongSurface(
+                start_ref, nearest_start, end, &filter, result, visited, &visited_count, 32))) {
             return 0;
         }
-    }
-    dtPolyRef visited[32];
-    int visited_count = 0;
-    if (dtStatusFailed(query->query->moveAlongSurface(
-            start_ref, nearest_start, end, &filter, result, visited, &visited_count, 32))) {
+        const dtPolyRef result_ref = visited_count > 0 ? visited[visited_count - 1] : start_ref;
+        float height = result[1];
+        if (dtStatusSucceed(query->query->getPolyHeight(result_ref, result, &height))) {
+            result[1] = height;
+        }
+        *result_ref_value = static_cast<uint64_t>(result_ref);
+        return 1;
+    } catch (...) {
         return 0;
     }
-    const dtPolyRef result_ref = visited_count > 0 ? visited[visited_count - 1] : start_ref;
-    float height = result[1];
-    if (dtStatusSucceed(query->query->getPolyHeight(result_ref, result, &height))) {
-        result[1] = height;
-    }
-    *result_ref_value = static_cast<uint64_t>(result_ref);
-    return 1;
 }
 
 extern "C" int32_t tz_navmesh_raycast(
@@ -644,29 +685,33 @@ extern "C" int32_t tz_navmesh_raycast(
     float* hit_normal) {
     if (query == nullptr || start == nullptr || end == nullptr || half_extents == nullptr ||
         hit_t == nullptr || hit_position == nullptr || hit_normal == nullptr) return 0;
-    dtQueryFilter filter;
-    filter.setIncludeFlags(kWalkFlag);
-    dtPolyRef start_ref = 0;
-    float nearest_start[3];
-    if (dtStatusFailed(query->query->findNearestPoly(
-            start, half_extents, &filter, &start_ref, nearest_start)) || start_ref == 0) return 0;
-    dtPolyRef path[64];
-    int path_count = 0;
-    float t = 0.0f;
-    if (dtStatusFailed(query->query->raycast(
-            start_ref, nearest_start, end, &filter, &t, hit_normal, path, &path_count, 64))) return 0;
-    const float clamped_t = std::min(1.0f, t);
-    hit_position[0] = nearest_start[0] + (end[0] - nearest_start[0]) * clamped_t;
-    hit_position[1] = nearest_start[1] + (end[1] - nearest_start[1]) * clamped_t;
-    hit_position[2] = nearest_start[2] + (end[2] - nearest_start[2]) * clamped_t;
-    if (path_count > 0) {
-        float height = hit_position[1];
-        if (dtStatusSucceed(query->query->getPolyHeight(path[path_count - 1], hit_position, &height))) {
-            hit_position[1] = height;
+    try {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kWalkFlag);
+        dtPolyRef start_ref = 0;
+        float nearest_start[3];
+        if (dtStatusFailed(query->query->findNearestPoly(
+                start, half_extents, &filter, &start_ref, nearest_start)) || start_ref == 0) return 0;
+        dtPolyRef path[64];
+        int path_count = 0;
+        float t = 0.0f;
+        if (dtStatusFailed(query->query->raycast(
+                start_ref, nearest_start, end, &filter, &t, hit_normal, path, &path_count, 64))) return 0;
+        const float clamped_t = std::min(1.0f, t);
+        hit_position[0] = nearest_start[0] + (end[0] - nearest_start[0]) * clamped_t;
+        hit_position[1] = nearest_start[1] + (end[1] - nearest_start[1]) * clamped_t;
+        hit_position[2] = nearest_start[2] + (end[2] - nearest_start[2]) * clamped_t;
+        if (path_count > 0) {
+            float height = hit_position[1];
+            if (dtStatusSucceed(query->query->getPolyHeight(path[path_count - 1], hit_position, &height))) {
+                hit_position[1] = height;
+            }
         }
+        *hit_t = clamped_t;
+        return 1;
+    } catch (...) {
+        return 0;
     }
-    *hit_t = clamped_t;
-    return 1;
 }
 
 extern "C" int32_t tz_navmesh_sample_height(
@@ -675,13 +720,17 @@ extern "C" int32_t tz_navmesh_sample_height(
     const float* half_extents,
     float* height) {
     if (query == nullptr || point == nullptr || half_extents == nullptr || height == nullptr) return 0;
-    dtQueryFilter filter;
-    filter.setIncludeFlags(kWalkFlag);
-    dtPolyRef reference = 0;
-    float projected[3];
-    if (dtStatusFailed(query->query->findNearestPoly(
-            point, half_extents, &filter, &reference, projected)) || reference == 0) return 0;
-    return dtStatusSucceed(query->query->getPolyHeight(reference, projected, height)) ? 1 : 0;
+    try {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kWalkFlag);
+        dtPolyRef reference = 0;
+        float projected[3];
+        if (dtStatusFailed(query->query->findNearestPoly(
+                point, half_extents, &filter, &reference, projected)) || reference == 0) return 0;
+        return dtStatusSucceed(query->query->getPolyHeight(reference, projected, height)) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 extern "C" int32_t tz_navmesh_obstacle_add_box(
@@ -698,21 +747,31 @@ extern "C" int32_t tz_navmesh_obstacle_add_box(
         set_error(error, error_capacity, "动态障碍参数无效 / invalid dynamic obstacle arguments");
         return 0;
     }
-    // 业务描述物体真实盒体；导航层在地面方向做Minkowski扩张，避免Agent中心合法但表现体积插入障碍。 / Business supplies physical bounds; navigation expands the ground footprint so a valid agent center cannot visually overlap the obstacle.
-    const float navigation_half_extents[3] = {
-        half_extents[0] + query->agent_radius,
-        half_extents[1],
-        half_extents[2] + query->agent_radius,
-    };
-    dtObstacleRef reference = 0;
-    const dtStatus status = query->tile_cache->addBoxObstacle(
-        center, navigation_half_extents, yaw_radians, &reference);
-    if (dtStatusFailed(status) || reference == 0) {
-        set_error(error, error_capacity, "动态障碍队列已满或容量不足 / dynamic obstacle queue or capacity is full");
+    try {
+        // 业务描述物体真实盒体；导航层在地面方向做Minkowski扩张，避免Agent中心合法但表现体积插入障碍。 / Business supplies physical bounds; navigation expands the ground footprint so a valid agent center cannot visually overlap the obstacle.
+        const float navigation_half_extents[3] = {
+            half_extents[0] + query->agent_radius,
+            half_extents[1],
+            half_extents[2] + query->agent_radius,
+        };
+        dtObstacleRef reference = 0;
+        const dtStatus status = query->tile_cache->addBoxObstacle(
+            center, navigation_half_extents, yaw_radians, &reference);
+        if (dtStatusFailed(status) || reference == 0) {
+            set_error(error, error_capacity, "动态障碍队列已满或容量不足 / dynamic obstacle queue or capacity is full");
+            return 0;
+        }
+        *obstacle_ref = static_cast<uint64_t>(reference);
+        return 1;
+    } catch (const std::exception& exception) {
+        set_exception_error(
+            error, error_capacity, exception,
+            "动态障碍添加发生异常 / adding dynamic obstacle threw an exception");
+        return 0;
+    } catch (...) {
+        set_error(error, error_capacity, "动态障碍添加发生未知错误 / unknown error adding dynamic obstacle");
         return 0;
     }
-    *obstacle_ref = static_cast<uint64_t>(reference);
-    return 1;
 }
 
 extern "C" int32_t tz_navmesh_obstacle_remove(
@@ -724,11 +783,21 @@ extern "C" int32_t tz_navmesh_obstacle_remove(
         set_error(error, error_capacity, "动态障碍引用无效 / invalid dynamic obstacle reference");
         return 0;
     }
-    if (dtStatusFailed(query->tile_cache->removeObstacle(static_cast<dtObstacleRef>(obstacle_ref)))) {
-        set_error(error, error_capacity, "动态障碍不存在或更新队列已满 / obstacle is missing or update queue is full");
+    try {
+        if (dtStatusFailed(query->tile_cache->removeObstacle(static_cast<dtObstacleRef>(obstacle_ref)))) {
+            set_error(error, error_capacity, "动态障碍不存在或更新队列已满 / obstacle is missing or update queue is full");
+            return 0;
+        }
+        return 1;
+    } catch (const std::exception& exception) {
+        set_exception_error(
+            error, error_capacity, exception,
+            "动态障碍移除发生异常 / removing dynamic obstacle threw an exception");
+        return 0;
+    } catch (...) {
+        set_error(error, error_capacity, "动态障碍移除发生未知错误 / unknown error removing dynamic obstacle");
         return 0;
     }
-    return 1;
 }
 
 extern "C" int32_t tz_navmesh_obstacle_update(
@@ -743,16 +812,26 @@ extern "C" int32_t tz_navmesh_obstacle_update(
         set_error(error, error_capacity, "动态障碍更新参数无效 / invalid obstacle update arguments");
         return 0;
     }
-    int processed = 0;
-    bool current = false;
-    while (processed < max_tile_updates && !current) {
-        if (dtStatusFailed(query->tile_cache->update(0.0f, query->mesh, &current))) {
-            set_error(error, error_capacity, "动态障碍Tile重建失败 / dynamic obstacle tile rebuild failed");
-            return 0;
+    try {
+        int processed = 0;
+        bool current = false;
+        while (processed < max_tile_updates && !current) {
+            if (dtStatusFailed(query->tile_cache->update(0.0f, query->mesh, &current))) {
+                set_error(error, error_capacity, "动态障碍Tile重建失败 / dynamic obstacle tile rebuild failed");
+                return 0;
+            }
+            ++processed;
         }
-        ++processed;
+        *processed_tile_updates = processed;
+        *up_to_date = current ? 1 : 0;
+        return 1;
+    } catch (const std::exception& exception) {
+        set_exception_error(
+            error, error_capacity, exception,
+            "动态障碍更新发生异常 / updating dynamic obstacles threw an exception");
+        return 0;
+    } catch (...) {
+        set_error(error, error_capacity, "动态障碍更新发生未知错误 / unknown error updating dynamic obstacles");
+        return 0;
     }
-    *processed_tile_updates = processed;
-    *up_to_date = current ? 1 : 0;
-    return 1;
 }

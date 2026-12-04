@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 #[cfg(test)]
 mod buffer_tests;
 
-const MAX_FRAME_LEN: usize = 1024 * 1024;
+pub(crate) const MAX_SCENE_FRAME_LEN: usize = 1024 * 1024;
 const ACTOR_LOCATION_ENVELOPE_MSGCODE: u16 = 29_999;
 const ACTOR_LOCATION_ENVELOPE_HEADER_LEN: usize = 14;
 const ACTOR_LOCATION_BATCH_ENVELOPE_MSGCODE: u16 = 29_997;
@@ -169,7 +169,7 @@ impl RemoteTransportMetrics {
         let mut diagnostics = self
             .diagnostics
             .lock()
-            .expect("remote transport diagnostic lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .iter()
             .map(|(key, counters)| RemoteTransportDiagnosticSnapshot {
                 msgcode: key.msgcode,
@@ -260,7 +260,7 @@ impl RemoteTransportMetrics {
         let mut diagnostics = self
             .diagnostics
             .lock()
-            .expect("remote transport diagnostic lock poisoned");
+            .unwrap_or_else(|error| error.into_inner());
         if diagnostics.len() >= MAX_DIAGNOSTIC_KEYS && !diagnostics.contains_key(&key) {
             return;
         }
@@ -1298,7 +1298,7 @@ fn try_next_writer_frame(
 
 async fn read_frame(reader: &mut OwnedReadHalf) -> CallResult {
     let length = reader.read_u32().await.map_err(|error| error.to_string())? as usize;
-    if !(2..=MAX_FRAME_LEN).contains(&length) {
+    if !(2..=MAX_SCENE_FRAME_LEN).contains(&length) {
         return Err(format!("invalid scene response frame length: {length}"));
     }
     let mut frame = vec![0_u8; length];

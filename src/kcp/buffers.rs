@@ -40,21 +40,26 @@ impl CacheReservation {
             bail!("KCP session byte limit is full");
         }
         if !self.process.try_resize(bytes) {
-            // Failed process growth must return the already acquired session delta.
-            assert!(self.session.try_resize(self.bytes));
+            // 进程额度扩容失败时回退已申请的会话增量；回退属于缩减，正常不会失败。
+            // Failed process growth must return the already acquired session delta; shrinking back never fails.
+            let rolled_back = self.session.try_resize(self.bytes);
+            debug_assert!(rolled_back);
             bail!("KCP process byte limit is full");
         }
         self.bytes = bytes;
         Ok(())
     }
 
-    pub(super) fn shrink_to(&mut self, bytes: usize) {
-        assert!(
-            bytes <= self.bytes,
-            "KCP allocation exceeded its preflight bound"
-        );
+    pub(super) fn shrink_to(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.bytes {
+            // 保留已获取的预检额度不越界修改，返回单会话错误由上层关闭该会话而非 panic 共享监听。
+            // Keep the already-acquired preflight reservation intact and return a single-session error instead of panicking the shared listener.
+            bail!(
+                "KCP allocation ({bytes} bytes) exceeded its preflight bound ({} bytes)",
+                self.bytes
+            );
+        }
         self.resize(bytes)
-            .expect("shrinking a reservation cannot fail");
     }
 }
 

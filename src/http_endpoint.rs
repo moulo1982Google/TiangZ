@@ -254,7 +254,7 @@ impl HttpPendingRequests {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PendingTable> {
-        self.inner.lock().expect("http pending map poisoned")
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     #[cfg(test)]
@@ -983,8 +983,8 @@ fn warn_busy_with_detached(state: &EndpointState) {
         let mut last = state
             .last_busy_warning
             .lock()
-            .expect("http busy warning poisoned");
-        if last.is_some_and(|last| now.duration_since(last) < BUSY_WARNING_INTERVAL) {
+            .unwrap_or_else(|error| error.into_inner());
+        if last.is_some_and(|last| now.saturating_duration_since(last) < BUSY_WARNING_INTERVAL) {
             return;
         }
         *last = Some(now);
@@ -2054,5 +2054,55 @@ mod tests {
         );
         assert!(pending.len() == 0, "late completion must release admission");
         endpoints.stop(Duration::from_secs(2)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_waiter_drop_recovers_from_poisoned_lock_and_preserves_submitted_permit() {
+        let pending = HttpPendingRequests::default();
+        let permits = Arc::new(Semaphore::new(2));
+
+        let permit_unsubmitted = Arc::clone(&permits).try_acquire_owned().unwrap();
+        let (unsubmitted_id, _rx1, waiter_unsubmitted) = pending.register(0, permit_unsubmitted);
+
+        let permit_submitted = Arc::clone(&permits).try_acquire_owned().unwrap();
+        let (submitted_id, _rx2, mut waiter_submitted) = pending.register(0, permit_submitted);
+        waiter_submitted.submitted = true;
+        assert_eq!(permits.available_permits(), 0);
+        assert_eq!(pending.len(), 2);
+
+        let poison_inner = Arc::clone(&pending.inner);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poison_inner.lock().unwrap();
+            panic!("inject http pending mutex poison");
+        }));
+        assert!(
+            pending.inner.lock().is_err(),
+            "http pending mutex must be poisoned"
+        );
+
+        // 未入队 waiter 析构应移除登记并归还许可，不得 panic。
+        // Dropping an unsubmitted waiter removes its entry and returns its permit without panicking.
+        drop(waiter_unsubmitted);
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(pending.len(), 1);
+        assert!(!pending.is_pending(unsubmitted_id));
+
+        // 已入队 waiter 析构只关闭回复，必须保留许可直到业务结算。
+        // Dropping a submitted waiter detaches the reply and preserves the execution permit until settlement.
+        drop(waiter_submitted);
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "submitted waiter drop must retain its execution permit"
+        );
+        assert_eq!(pending.len(), 1);
+        assert!(!pending.is_pending(submitted_id));
+        let snapshot = pending.snapshot();
+        assert_eq!(snapshot.in_flight, 1);
+        assert_eq!(snapshot.detached, 1);
+
+        assert!(pending.discard(submitted_id, true));
+        assert_eq!(permits.available_permits(), 2);
+        assert_eq!(pending.len(), 0);
     }
 }

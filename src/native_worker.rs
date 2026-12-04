@@ -44,6 +44,97 @@ struct Shared {
     changed: Notify,
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct WorkerExitGuard<'a> {
+    state: &'a Arc<Shared>,
+    receiver: &'a mpsc::Receiver<Job>,
+}
+
+impl Drop for WorkerExitGuard<'_> {
+    /// 线程异常退出时关闭准入、排空已排队任务并唤醒 drain 与主循环，防止停机或热更等到超时。
+    /// On abnormal worker exit, closes admission, drains queued jobs, and wakes drain and the main loop so shutdown/hotfix never stalls until deadline.
+    fn drop(&mut self) {
+        let (was_accepting, was_running) = {
+            let mut stats = lock_unpoisoned(&self.state.stats);
+            let was_accepting = std::mem::replace(&mut stats.accepting, false);
+            let was_running = std::mem::replace(&mut stats.running, false);
+            (was_accepting, was_running)
+        };
+        let mut drained = 0usize;
+        while let Ok(job) = self.receiver.try_recv() {
+            drained += 1;
+            let _ = job.reply.send(Err("native worker terminated".into()));
+        }
+        if drained > 0 {
+            let mut stats = lock_unpoisoned(&self.state.stats);
+            stats.pending = stats.pending.saturating_sub(drained);
+            stats.failed = stats.failed.saturating_add(drained as u64);
+        }
+        if drained > 0 || was_running || was_accepting {
+            crate::host_wake::notify_async_result();
+            self.state.changed.notify_waiters();
+        }
+    }
+}
+
+struct JobGuard<'a> {
+    state: &'a Arc<Shared>,
+    started: Instant,
+    reply: Option<oneshot::Sender<Result<String, String>>>,
+    completed: bool,
+}
+
+impl JobGuard<'_> {
+    fn finish(mut self, result: Result<String, String>) {
+        self.completed = true;
+        {
+            let mut stats = lock_unpoisoned(&self.state.stats);
+            stats.compute_micros = stats
+                .compute_micros
+                .saturating_add(self.started.elapsed().as_micros() as u64);
+            stats.running = false;
+            stats.pending = stats.pending.saturating_sub(1);
+            stats.completed = stats.completed.saturating_add(1);
+            stats.failed = stats.failed.saturating_add(u64::from(result.is_err()));
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result);
+        }
+        // 结果已可取后再叫醒主循环，空闲 Process 无需等到下一个 idle tick。
+        // Wake the loop only after the result is observable so an idle Process need not wait for the next idle tick.
+        crate::host_wake::notify_async_result();
+        self.state.changed.notify_waiters();
+    }
+}
+
+impl Drop for JobGuard<'_> {
+    /// 即使捕获的自定义 panic payload 在 Drop 时二次 panic，仍由守卫归还计数、交付失败并唤醒等待方。
+    /// Even if dropping a custom panic payload panics again, this guard still settles stats, delivers an error, and wakes waiters.
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut stats = lock_unpoisoned(&self.state.stats);
+            stats.compute_micros = stats
+                .compute_micros
+                .saturating_add(self.started.elapsed().as_micros() as u64);
+            stats.running = false;
+            stats.pending = stats.pending.saturating_sub(1);
+            stats.completed = stats.completed.saturating_add(1);
+            stats.failed = stats.failed.saturating_add(1);
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err("native worker computation panicked".into()));
+        }
+        crate::host_wake::notify_async_result();
+        self.state.changed.notify_waiters();
+    }
+}
+
 struct Worker {
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -67,19 +158,30 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name(format!("native:{}", spec.name))
             .spawn(move || {
+                let _exit_guard = WorkerExitGuard {
+                    state: &state,
+                    receiver: &receiver,
+                };
                 while let Ok(job) = receiver.recv() {
                     let started = Instant::now();
                     {
-                        let mut stats = state.stats.lock().unwrap();
+                        let mut stats = lock_unpoisoned(&state.stats);
                         stats.running = true;
                         stats.wait_micros = stats
                             .wait_micros
                             .saturating_add(job.enqueued.elapsed().as_micros() as u64);
                     }
+                    let Job { input, reply, .. } = job;
+                    let job_guard = JobGuard {
+                        state: &state,
+                        started,
+                        reply: Some(reply),
+                        completed: false,
+                    };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // 业务错误也会跨V8边界；超限用固定诊断替换，panic诊断保持独立。
                         // Compute errors also cross V8; replace oversized values with fixed diagnostics, preserving panic diagnostics.
-                        match (spec.compute)(job.input) {
+                        match (spec.compute)(input) {
                             Ok(output) if output.len() > spec.max_output_bytes => {
                                 Err("native worker output too large".into())
                             }
@@ -90,21 +192,7 @@ impl Worker {
                         }
                     }))
                     .unwrap_or_else(|_| Err("native worker computation panicked".into()));
-                    {
-                        let mut stats = state.stats.lock().unwrap();
-                        stats.compute_micros = stats
-                            .compute_micros
-                            .saturating_add(started.elapsed().as_micros() as u64);
-                        stats.running = false;
-                        stats.pending -= 1;
-                        stats.completed += 1;
-                        stats.failed += u64::from(result.is_err());
-                    }
-                    let _ = job.reply.send(result);
-                    // 结果已可取后再叫醒主循环，空闲 Process 无需等到下一个 idle tick。
-                    // Wake the loop only after the result is observable so an idle Process need not wait for the next idle tick.
-                    crate::host_wake::notify_async_result();
-                    state.changed.notify_waiters();
+                    job_guard.finish(result);
                 }
             })?;
         Ok(Self {
@@ -118,7 +206,7 @@ impl Worker {
 
     /// 准入与计数在同一锁内；调用方丢弃接收端不取消任务。 / Atomically admits and counts jobs; dropping the reply does not cancel work.
     fn submit(&self, input: String) -> Result<oneshot::Receiver<Result<String, String>>, String> {
-        let mut stats = self.shared.stats.lock().unwrap();
+        let mut stats = lock_unpoisoned(&self.shared.stats);
         let error = if !stats.accepting {
             Some("native worker draining")
         } else if input.len() > self.max_input_bytes {
@@ -133,9 +221,7 @@ impl Worker {
             return Err(error.into());
         }
         let (reply, receiver) = oneshot::channel();
-        self.sender
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.sender)
             .as_ref()
             .ok_or_else(|| "native worker unavailable".to_string())?
             .try_send(Job {
@@ -150,13 +236,13 @@ impl Worker {
 
     /// 排空不可逆，接收端超时不能重新打开准入。 / Drain is irreversible; caller timeout cannot reopen admission.
     fn stop_admission(&self) {
-        self.shared.stats.lock().unwrap().accepting = false;
-        self.sender.lock().unwrap().take();
+        lock_unpoisoned(&self.shared.stats).accepting = false;
+        lock_unpoisoned(&self.sender).take();
     }
 
     /// 只 join 已退出线程，超时路径绝不无限阻塞 V8。 / Joins only exited threads and never blocks V8 indefinitely on a timeout path.
     fn exited(&self) -> bool {
-        let mut thread = self.thread.lock().unwrap();
+        let mut thread = lock_unpoisoned(&self.thread);
         if thread.as_ref().is_some_and(|thread| !thread.is_finished()) {
             return false;
         }
@@ -173,7 +259,7 @@ impl Worker {
             let notified = self.shared.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.shared.stats.lock().unwrap().pending == 0 {
+            if lock_unpoisoned(&self.shared.stats).pending == 0 {
                 break;
             }
             notified.await;
@@ -184,6 +270,7 @@ impl Worker {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Registry(BTreeMap<String, Arc<Worker>>, Arc<AtomicUsize>);
 impl Registry {
     /// 启动期创建固定清单，重复身份失败。 / Creates an immutable startup catalog and rejects duplicate identities.
@@ -211,7 +298,7 @@ impl Registry {
                 .0
                 .values()
                 .map(|w| {
-                    let stats = w.shared.stats.lock().unwrap();
+                    let stats = lock_unpoisoned(&w.shared.stats);
                     let pending = stats.pending;
                     let accepting = stats.accepting;
                     drop(stats);
@@ -231,7 +318,7 @@ impl Registry {
     pub fn snapshot(&self) -> Vec<(String, Stats)> {
         self.0
             .iter()
-            .map(|(name, worker)| (name.clone(), worker.shared.stats.lock().unwrap().clone()))
+            .map(|(name, worker)| (name.clone(), lock_unpoisoned(&worker.shared.stats).clone()))
             .collect()
     }
 
@@ -261,10 +348,8 @@ impl Registry {
 /// 只允许访问构建清单中的 worker。 / Resolves only workers declared in the build catalog.
 fn lookup(state: &OpState, name: &str) -> Result<Arc<Worker>, JsErrorBox> {
     state
-        .borrow::<Registry>()
-        .0
-        .get(name)
-        .cloned()
+        .try_borrow::<Registry>()
+        .and_then(|registry| registry.0.get(name).cloned())
         .ok_or_else(|| JsErrorBox::generic("unknown native worker"))
 }
 
@@ -299,7 +384,7 @@ fn op_native_worker_stats(
     state: &mut OpState,
     #[string] name: String,
 ) -> Result<Stats, JsErrorBox> {
-    Ok(lookup(state, &name)?.shared.stats.lock().unwrap().clone())
+    Ok(lock_unpoisoned(&lookup(state, &name)?.shared.stats).clone())
 }
 
 deno_core::extension!(
@@ -308,7 +393,10 @@ deno_core::extension!(
         op_native_worker_call,
         op_native_worker_drain,
         op_native_worker_stats
-    ]
+    ],
+    state = |state| {
+        state.put(Registry::default());
+    },
 );
 
 #[cfg(test)]
@@ -565,5 +653,106 @@ mod tests {
         state.borrow::<Registry>().stop_admission();
         assert!(state.borrow::<Registry>().snapshot().is_empty());
         assert_eq!(state.borrow::<Registry>().pending(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extension_state_hook_installs_default_empty_registry() {
+        let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
+            extensions: vec![native_workers::init()],
+            ..Default::default()
+        });
+        runtime
+            .execute_script(
+                "default-registry-test",
+                r#"
+                let threw = false;
+                try {
+                  Deno.core.ops.op_native_worker_stats("missing");
+                } catch (error) {
+                  threw = String(error).includes("unknown native worker");
+                }
+                if (!threw) throw Error("expected unknown native worker error");
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn double_panic_in_payload_drop_settles_stats_drains_queued_jobs_and_completes_drain() {
+        struct PanicOnDrop;
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("double panic while dropping custom panic payload");
+            }
+        }
+
+        // 用独立门控确保首个任务进入计算后再入队后续任务，然后触发自定义 payload 二次 panic。
+        // Use a dedicated gate so queued jobs are guaranteed in the channel before the first job triggers a payload-drop double panic.
+        static DOUBLE_PANIC_GATE: OnceLock<(Mutex<(bool, bool)>, std::sync::Condvar)> =
+            OnceLock::new();
+
+        fn double_panic_compute(input: String) -> Result<String, String> {
+            if input == "double_panic" {
+                let (lock, cv) = DOUBLE_PANIC_GATE
+                    .get_or_init(|| (Mutex::new((false, false)), std::sync::Condvar::new()));
+                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                state.0 = true;
+                cv.notify_all();
+                let _guard = cv
+                    .wait_while(state, |state| !state.1)
+                    .unwrap_or_else(|error| error.into_inner());
+                std::panic::panic_any(PanicOnDrop);
+            }
+            Ok(input)
+        }
+
+        let worker = Worker::new(WorkerSpec {
+            name: "double-panic",
+            capacity: 4,
+            max_input_bytes: 32,
+            max_output_bytes: 32,
+            compute: double_panic_compute,
+        })
+        .unwrap();
+
+        let first = worker.submit("double_panic".into()).unwrap();
+        let (lock, cv) = DOUBLE_PANIC_GATE
+            .get_or_init(|| (Mutex::new((false, false)), std::sync::Condvar::new()));
+        {
+            let guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let _guard = cv
+                .wait_while(guard, |state| !state.0)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+
+        let second = worker.submit("queued_1".into()).unwrap();
+        let third = worker.submit("queued_2".into()).unwrap();
+        assert_eq!(lock_unpoisoned(&worker.shared.stats).pending, 3);
+
+        {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.1 = true;
+            cv.notify_all();
+        }
+
+        let first_err = first.await.unwrap().unwrap_err();
+        assert!(first_err.contains("panicked"), "{first_err}");
+        let second_err = second.await.unwrap().unwrap_err();
+        assert!(second_err.contains("terminated"), "{second_err}");
+        let third_err = third.await.unwrap().unwrap_err();
+        assert!(third_err.contains("terminated"), "{third_err}");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker.drain())
+            .await
+            .expect("drain must complete promptly after abnormal worker exit");
+
+        let stats = lock_unpoisoned(&worker.shared.stats).clone();
+        assert_eq!(stats.pending, 0);
+        assert!(!stats.running);
+        assert!(!stats.accepting);
+        assert_eq!(stats.completed, 1);
+        assert_eq!(stats.failed, 3);
+        assert!(worker.submit("after".into()).is_err());
     }
 }

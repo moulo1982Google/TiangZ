@@ -193,7 +193,7 @@ impl ConnectionRegistration {
         let shutdown = writer.shutdown_tx.clone();
         writers
             .lock()
-            .expect("connection writer map poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .insert(connection_id, writer);
         Self {
             writers,
@@ -209,7 +209,7 @@ impl Drop for ConnectionRegistration {
         let _ = self.shutdown.send(true);
         self.writers
             .lock()
-            .expect("connection writer map poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .remove(&self.connection_id);
     }
 }
@@ -278,5 +278,55 @@ mod tests {
         assert!(error.to_string().contains("stop budget"));
         assert!(endpoints.is_empty());
         assert!(dropped.iter().all(|flag| flag.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn connection_registration_drop_recovers_from_poisoned_writers_lock() {
+        let writers = ConnectionWriters::default();
+        let (tx, _rx) = mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let writer = ConnectionWriter {
+            process_buffer_budget: tiangz_transport::buffer_budget::BufferBudget::new(1024),
+            sender: tx,
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            queued_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shutdown_tx,
+        };
+        let registration = ConnectionRegistration::new(Arc::clone(&writers), 42, writer.clone());
+
+        let poison_writers = Arc::clone(&writers);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poison_writers.lock().unwrap();
+            panic!("inject writers mutex poison");
+        }));
+        assert!(writers.lock().is_err(), "writers mutex must be poisoned");
+
+        // 锁中毒时 Drop 不得二次 panic，必须移除连接并通知关闭。
+        // Drop under a poisoned mutex must not panic; it must remove the connection and signal shutdown.
+        drop(registration);
+        assert!(*shutdown_rx.borrow());
+        assert!(
+            !writers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&42)
+        );
+
+        // 中毒后的映射继续注册与销毁也保持可恢复。
+        // Subsequent registrations and drops also recover cleanly on the poisoned map.
+        let registration2 = ConnectionRegistration::new(Arc::clone(&writers), 43, writer);
+        assert!(
+            writers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&43)
+        );
+        drop(registration2);
+        assert!(
+            writers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+        );
     }
 }

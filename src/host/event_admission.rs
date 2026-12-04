@@ -17,20 +17,34 @@ pub(crate) struct EventAdmission {
     disconnects: Arc<ControlAdmission>,
 }
 
+/// 仅代表数据事件载荷的字节预留，类型上与断线控制预留隔离，确保缩减只发生在数据回复上。
+/// Represents a byte reservation exclusively for data event payloads, separated at the type level from disconnect reservations so shrinking applies only to data replies.
+pub(crate) struct DataEventReservation {
+    held: BufferReservation,
+    bytes: usize,
+}
+
+impl fmt::Debug for DataEventReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("EventBytes").field(&self.bytes).finish()
+    }
+}
+
 pub(crate) enum EventReservation {
-    Data {
-        held: BufferReservation,
-        bytes: usize,
-    },
-    Disconnect {
-        _held: ControlReservation,
-    },
+    Data(DataEventReservation),
+    Disconnect { _held: ControlReservation },
+}
+
+impl From<DataEventReservation> for EventReservation {
+    fn from(value: DataEventReservation) -> Self {
+        Self::Data(value)
+    }
 }
 
 impl fmt::Debug for EventReservation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Data { bytes, .. } => f.debug_tuple("EventBytes").field(bytes).finish(),
+            Self::Data(data) => fmt::Debug::fmt(data, f),
             Self::Disconnect { .. } => f.write_str("DisconnectBytes"),
         }
     }
@@ -49,9 +63,9 @@ impl EventAdmission {
     }
 
     /// 只拒绝尚未执行的新工作；回复使用发起调用前已取得的守卫。 / Rejects only new unexecuted work; replies use the guard obtained before dispatch.
-    pub(crate) fn try_reserve(&self, payload: usize) -> Option<EventReservation> {
+    pub(crate) fn try_reserve(&self, payload: usize) -> Option<DataEventReservation> {
         let bytes = payload.checked_add(EVENT_OVERHEAD)?;
-        Some(EventReservation::Data {
+        Some(DataEventReservation {
             held: self.data.try_reserve(bytes)?,
             bytes,
         })
@@ -86,19 +100,40 @@ impl EventAdmission {
     }
 }
 
-impl EventReservation {
-    /// 确认实际回复后只缩减；不得在业务已执行后尝试追加额度。 / Only shrinks after the actual reply is known; never acquires extra capacity after execution.
-    pub(crate) fn shrink(&mut self, payload: usize) {
-        let Self::Data { held, bytes } = self else {
-            panic!("disconnect reservation cannot own a reply");
+impl DataEventReservation {
+    /// 确认实际回复后只缩减；不得在业务已执行后尝试追加额度，异常超限时保留原预留并记录日志，不触发进程 panic。
+    /// Only shrinks after the actual reply is known; never acquires extra capacity after execution, keeping the original reservation and logging instead of panicking on unexpected excess.
+    pub(crate) fn shrink(&mut self, payload: usize) -> bool {
+        let Some(cost) = payload.checked_add(EVENT_OVERHEAD) else {
+            tracing::error!(
+                target: "tiangz::host",
+                payload,
+                reserved_bytes = self.bytes,
+                "host event reply length overflowed while shrinking reservation"
+            );
+            return false;
         };
-        let cost = payload.checked_add(EVENT_OVERHEAD).unwrap();
-        assert!(
-            cost <= *bytes,
-            "reply exceeds its pre-execution reservation"
-        );
-        assert!(held.try_resize(cost));
-        *bytes = cost;
+        if cost > self.bytes {
+            tracing::error!(
+                target: "tiangz::host",
+                payload,
+                cost,
+                reserved_bytes = self.bytes,
+                "host event reply exceeded its pre-execution reservation; keeping existing budget"
+            );
+            return false;
+        }
+        if !self.held.try_resize(cost) {
+            tracing::error!(
+                target: "tiangz::host",
+                cost,
+                reserved_bytes = self.bytes,
+                "shrinking host event reservation unexpectedly failed"
+            );
+            return false;
+        }
+        self.bytes = cost;
+        true
     }
 }
 
@@ -141,6 +176,29 @@ mod tests {
         assert_eq!(admission.disconnect_snapshot().reserved, 0);
         assert_eq!(admission.snapshot().used_bytes, EVENT_OVERHEAD as u64);
         drop(data);
+        assert_eq!(admission.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn data_reservation_shrink_preserves_budget_without_panicking_on_oversized_payload() {
+        let admission = EventAdmission::with_capacity(1024);
+        let mut reservation = admission.try_reserve(256).unwrap();
+        let initial = (256 + EVENT_OVERHEAD) as u64;
+        assert_eq!(admission.snapshot().used_bytes, initial);
+
+        assert!(!reservation.shrink(512));
+        assert_eq!(admission.snapshot().used_bytes, initial);
+
+        assert!(!reservation.shrink(usize::MAX));
+        assert_eq!(admission.snapshot().used_bytes, initial);
+
+        assert!(reservation.shrink(64));
+        assert_eq!(
+            admission.snapshot().used_bytes,
+            (64 + EVENT_OVERHEAD) as u64
+        );
+
+        drop(reservation);
         assert_eq!(admission.snapshot().used_bytes, 0);
     }
 }

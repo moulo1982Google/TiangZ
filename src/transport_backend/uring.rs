@@ -254,7 +254,7 @@ async fn handle_raw_connection(
     let _ = shutdown_tx.send(true);
     writers
         .lock()
-        .expect("connection writer map poisoned")
+        .unwrap_or_else(|error| error.into_inner())
         .remove(&connection_id);
     event_tx
         .send(

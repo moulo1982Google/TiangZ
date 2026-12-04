@@ -1176,7 +1176,7 @@ async fn process_admission_counts_kcp_only_after_cookie_and_shares_tcp_capacity(
     close[0] = CLOSE;
     close[1] = PROTOCOL_VERSION;
     write_u32(&mut close, 2, 77);
-    write_u32(&mut close, 6, read_u32(&accepted, 2));
+    write_u32(&mut close, 6, read_u32(&accepted, 2).unwrap());
     udp.send(&close).await.unwrap();
     wait_admission(&admission, 0, 0).await;
 

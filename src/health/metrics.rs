@@ -21,12 +21,12 @@ pub(super) fn format_prometheus_metrics(process_name: &str, state: &ProcessHealt
     let hotfix = state
         .hotfix_snapshot
         .lock()
-        .expect("Hotfix observability lock poisoned")
+        .unwrap_or_else(|error| error.into_inner())
         .clone();
     let game_config = state
         .game_config_snapshot
         .lock()
-        .expect("game config observability lock poisoned")
+        .unwrap_or_else(|error| error.into_inner())
         .clone();
     let mut output = String::new();
 

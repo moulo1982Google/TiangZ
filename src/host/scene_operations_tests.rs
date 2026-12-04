@@ -40,7 +40,7 @@ fn submission_clock_rejects_invalid_and_future_samples_without_renewing_past_tim
 #[test]
 fn completion_reservation_failure_rolls_back_the_whole_unexecuted_batch() {
     use event_admission::{EVENT_OVERHEAD, EventAdmission};
-    let capacity = HOST_CALL_MAX_FRAME_LEN + EVENT_OVERHEAD;
+    let capacity = MAX_SCENE_FRAME_LEN + EVENT_OVERHEAD;
     let budget = EventAdmission::with_capacity(capacity);
     let mut operations = vec![
         operation(1, 3, 0, Bytes::new()),

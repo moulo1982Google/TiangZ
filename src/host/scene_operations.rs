@@ -115,8 +115,7 @@ pub(super) fn submitted_at(sampled_ms: f64) -> Result<Instant, JsErrorBox> {
         return Err(JsErrorBox::generic("invalid host scene submission clock"));
     }
     CLOCK_ORIGIN
-        .get()
-        .unwrap()
+        .get_or_init(std::time::Instant::now)
         .checked_add(Duration::from_millis(sampled_ms as u64))
         .map(Instant::from_std)
         .ok_or_else(|| JsErrorBox::generic("host scene submission clock overflow"))
@@ -246,7 +245,7 @@ async fn deliver(sink: &HostSceneCompletionSink, mut completion: HostSceneComple
             Ok(bytes) => bytes.len(),
             Err(error) => error.len(),
         };
-        reservation.shrink(size);
+        let _ = reservation.shrink(size);
     }
     loop {
         match sink(completion) {

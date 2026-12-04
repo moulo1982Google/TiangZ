@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::process::control_ingress::PublishedControls;
+use crate::transport::MAX_SCENE_FRAME_LEN;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use deno_core::error::AnyError;
@@ -26,7 +27,6 @@ pub(crate) mod scene_operations;
 #[cfg(test)]
 mod scene_operations_tests;
 
-const HOST_CALL_MAX_FRAME_LEN: usize = 1024 * 1024;
 /// 一次推进最多轮询事件循环的轮数；每轮之间让 tokio 运行已就绪任务，但从不挂起等待计时器。
 /// Max event-loop polls per pump; tokio runs ready tasks between rounds but never parks on a timer.
 const HOST_EVENT_LOOP_PUMP_ROUNDS: usize = 2;
@@ -57,7 +57,7 @@ pub struct BinaryOutboundBatch {
 
 #[derive(Debug)]
 pub struct HostSceneCompletion {
-    pub(crate) backing_reservation: Option<event_admission::EventReservation>,
+    pub(crate) backing_reservation: Option<event_admission::DataEventReservation>,
     pub operation_id: u32,
     pub result: std::result::Result<Vec<u8>, String>,
 }
@@ -86,7 +86,7 @@ struct HostSceneRoute {
 
 #[derive(Debug)]
 struct HostSceneOperation {
-    backing_reservation: Option<event_admission::EventReservation>,
+    backing_reservation: Option<event_admission::DataEventReservation>,
     operation_id: u32,
     route: Option<HostSceneRoute>,
     kind: u8,
@@ -316,7 +316,7 @@ fn reserve_scene_completions(
             let payload = if operation.kind == 3 {
                 0
             } else {
-                HOST_CALL_MAX_FRAME_LEN
+                MAX_SCENE_FRAME_LEN
             };
             let Some(reservation) = events.try_reserve(payload) else {
                 for operation in operations.iter_mut() {
@@ -348,7 +348,7 @@ fn push_outbound_batch(connection_ids: Vec<u64>, frame: JsBuffer) -> Result<(), 
             connection_ids.len()
         )));
     }
-    if !(2..=HOST_CALL_MAX_FRAME_LEN).contains(&frame.len()) {
+    if !(2..=MAX_SCENE_FRAME_LEN).contains(&frame.len()) {
         return Err(JsErrorBox::generic(format!(
             "invalid outbound frame length: {}",
             frame.len()
@@ -409,7 +409,7 @@ fn decode_packed_outbound(packet: Bytes) -> Result<Vec<BinaryOutboundBatch>> {
         offset = target_end;
 
         let frame_len = read_packed_u32(&packet, &mut offset)? as usize;
-        if !(2..=HOST_CALL_MAX_FRAME_LEN).contains(&frame_len) {
+        if !(2..=MAX_SCENE_FRAME_LEN).contains(&frame_len) {
             bail!("invalid packed outbound frame length: {frame_len}");
         }
         let frame_end = offset
@@ -492,7 +492,7 @@ fn decode_packed_scene_operations(packet: Bytes) -> Result<Vec<HostSceneOperatio
                     .context("unknown host scene route")?,
             )
         };
-        if kind != 3 && !(2..=HOST_CALL_MAX_FRAME_LEN).contains(&frame_len) {
+        if kind != 3 && !(2..=MAX_SCENE_FRAME_LEN).contains(&frame_len) {
             bail!("invalid host scene frame length: {frame_len}");
         }
         let frame_end = offset

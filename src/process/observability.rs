@@ -292,7 +292,7 @@ pub(super) fn maybe_log_metrics(
         .as_millis();
     let active_connections = writers
         .lock()
-        .expect("connection writers lock poisoned")
+        .unwrap_or_else(|error| error.into_inner())
         .len() as u64;
     let dropped_logs = crate::logging::dropped_lines();
     let remote_transport = snapshot_remote_transport();

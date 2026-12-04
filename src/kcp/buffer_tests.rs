@@ -188,3 +188,57 @@ fn one_datagram_ack_growth_accounts_for_intermediate_and_final_allocations() {
         baseline + 128 * 8
     );
 }
+
+#[test]
+fn kcp_session_move_across_threads_callback_and_drop_preserve_exact_budget() {
+    let budget = BufferBudget::new(64 * 1024);
+    let session = KcpSession::new_with_budget(99, config(), budget.clone()).unwrap();
+    let baseline = budget.snapshot().used_bytes;
+    assert!(baseline > 0);
+
+    // 跨线程移动 KcpSession 后触发 C 侧 kcp_output 回调，验证 NonNull<OutputQueue> 地址稳定且预算精确。
+    // Move KcpSession across threads and invoke C's kcp_output callback to verify NonNull<OutputQueue> stability and exact budget accounting.
+    let mut moved = std::thread::spawn(move || {
+        let mut session = session;
+        session.send(b"moved across threads").unwrap();
+        session.update(10).unwrap();
+        session
+    })
+    .join()
+    .unwrap();
+
+    let mut datagrams = Vec::new();
+    while let Some(datagram) = moved.take_output() {
+        datagrams.push(datagram);
+    }
+    assert!(!datagrams.is_empty());
+    let output_bytes: u64 = datagrams.iter().map(|packet| packet.len() as u64).sum();
+    assert!(budget.snapshot().used_bytes > output_bytes);
+
+    drop(moved);
+    assert_eq!(budget.snapshot().used_bytes, output_bytes);
+    drop(datagrams);
+    assert_eq!(budget.snapshot().used_bytes, 0);
+}
+
+#[test]
+fn cache_reservation_shrink_to_rejects_unexpected_growth_without_panicking_and_preserves_budget() {
+    let session = BufferBudget::new(1024);
+    let process = BufferBudget::new(1024);
+    let mut reservation = CacheReservation::new(&session, &process, 256).unwrap();
+    assert_eq!(session.snapshot().used_bytes, 256);
+    assert_eq!(process.snapshot().used_bytes, 256);
+
+    let error = reservation.shrink_to(512).unwrap_err();
+    assert!(error.to_string().contains("exceeded its preflight bound"));
+    assert_eq!(session.snapshot().used_bytes, 256);
+    assert_eq!(process.snapshot().used_bytes, 256);
+
+    reservation.shrink_to(128).unwrap();
+    assert_eq!(session.snapshot().used_bytes, 128);
+    assert_eq!(process.snapshot().used_bytes, 128);
+
+    drop(reservation);
+    assert_eq!(session.snapshot().used_bytes, 0);
+    assert_eq!(process.snapshot().used_bytes, 0);
+}

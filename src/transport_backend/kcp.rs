@@ -228,8 +228,10 @@ async fn handle_datagram(
     }
     match packet[0] {
         HELLO if packet.len() == HELLO_BYTES => {
-            let client_conn = read_u32(packet, 2);
-            let nonce = read_u64(packet, 6);
+            let (Some(client_conn), Some(nonce)) = (read_u32(packet, 2), read_u64(packet, 6))
+            else {
+                return Ok(());
+            };
             if client_conn == 0 {
                 return Ok(());
             }
@@ -246,10 +248,14 @@ async fn handle_datagram(
             context.stats.transport_write_completed(0, response.len());
         }
         CONNECT if packet.len() == CHALLENGE_BYTES => {
-            let client_conn = read_u32(packet, 2);
-            let nonce = read_u64(packet, 6);
-            let bucket = read_u32(packet, 14);
-            let cookie = read_u64(packet, 18);
+            let (Some(client_conn), Some(nonce), Some(bucket), Some(cookie)) = (
+                read_u32(packet, 2),
+                read_u64(packet, 6),
+                read_u32(packet, 14),
+                read_u64(packet, 18),
+            ) else {
+                return Ok(());
+            };
             if !valid_cookie(cookie_state, peer, client_conn, nonce, bucket, cookie) {
                 return Ok(());
             }
@@ -320,8 +326,10 @@ async fn handle_datagram(
             send_accept(socket, context, peer, local_conn, client_conn).await?;
         }
         DATA if packet.len() >= DATA_HEADER_BYTES + 24 => {
-            let remote_conn = read_u32(packet, 2);
-            let local_conn = read_u32(packet, 6);
+            let (Some(remote_conn), Some(local_conn)) = (read_u32(packet, 2), read_u32(packet, 6))
+            else {
+                return Ok(());
+            };
             let Some(session) = sessions.get_mut(&local_conn) else {
                 return Ok(());
             };
@@ -365,8 +373,10 @@ async fn handle_datagram(
             }
         }
         CLOSE if packet.len() == CLOSE_BYTES => {
-            let remote_conn = read_u32(packet, 2);
-            let local_conn = read_u32(packet, 6);
+            let (Some(remote_conn), Some(local_conn)) = (read_u32(packet, 2), read_u32(packet, 6))
+            else {
+                return Ok(());
+            };
             let Some(session) = sessions.get(&local_conn) else {
                 return Ok(());
             };
@@ -477,7 +487,7 @@ async fn remove_session(
     context
         .writers
         .lock()
-        .expect("connection writer map poisoned")
+        .unwrap_or_else(|error| error.into_inner())
         .remove(&session.connection_id);
     let _ = session.shutdown_tx.send(true);
     if notify_peer {

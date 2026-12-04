@@ -51,8 +51,12 @@ impl KcpClient {
     }
 
     pub async fn request(&mut self, frame: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        // 先校验超时期限再入队发送，避免无效超时已把帧写入 KCP 会话。
+        // Validate the deadline before queuing frames into KCP so an overflowing timeout never mutates session state.
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| anyhow::anyhow!("KCP request timeout overflow"))?;
         self.kcp.send(frame)?;
-        let deadline = Instant::now() + timeout;
         let mut packet = vec![0_u8; 2048];
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -92,8 +96,10 @@ impl KcpClient {
         {
             return Ok(());
         }
-        let sender_conn = read_u32(packet, 2);
-        let receiver_conn = read_u32(packet, 6);
+        let (Some(sender_conn), Some(receiver_conn)) = (read_u32(packet, 2), read_u32(packet, 6))
+        else {
+            return Ok(());
+        };
         if sender_conn != self.remote_conn || receiver_conn != self.local_conn {
             return Ok(());
         }
@@ -120,7 +126,9 @@ impl KcpClient {
 }
 
 async fn handshake(socket: &UdpSocket, local_conn: u32, nonce: u64) -> Result<u32> {
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(CONNECT_TIMEOUT)
+        .ok_or_else(|| anyhow::anyhow!("KCP handshake timeout overflow"))?;
     let mut hello = [0_u8; HELLO_BYTES];
     hello[0] = HELLO;
     hello[1] = PROTOCOL_VERSION;
@@ -140,8 +148,8 @@ async fn handshake(socket: &UdpSocket, local_conn: u32, nonce: u64) -> Result<u3
         if length != CHALLENGE_BYTES
             || packet[0] != CHALLENGE
             || packet[1] != PROTOCOL_VERSION
-            || read_u32(&packet, 2) != local_conn
-            || read_u64(&packet, 6) != nonce
+            || read_u32(&packet, 2) != Some(local_conn)
+            || read_u64(&packet, 6) != Some(nonce)
         {
             continue;
         }
@@ -160,9 +168,10 @@ async fn handshake(socket: &UdpSocket, local_conn: u32, nonce: u64) -> Result<u3
             if length == ACCEPT_BYTES
                 && packet[0] == ACCEPT
                 && packet[1] == PROTOCOL_VERSION
-                && read_u32(&packet, 6) == local_conn
+                && read_u32(&packet, 6) == Some(local_conn)
+                && let Some(remote_conn) = read_u32(&packet, 2)
             {
-                return Ok(read_u32(&packet, 2));
+                return Ok(remote_conn);
             }
         }
     }

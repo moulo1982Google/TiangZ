@@ -409,7 +409,7 @@ impl ProcessHealthState {
         *self
             .observability_snapshot
             .lock()
-            .expect("observability snapshot lock poisoned") = snapshot;
+            .unwrap_or_else(|error| error.into_inner()) = snapshot;
     }
 
     /// 原子发布一次成功 Reload 的 generation 与分段耗时，供 Prometheus 和验收脚本读取。 / Atomically publishes one successful Reload generation and segmented timings for Prometheus and acceptance tests.
@@ -429,7 +429,7 @@ impl ProcessHealthState {
         let mut snapshot = self
             .hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned");
+            .unwrap_or_else(|error| error.into_inner());
         snapshot.active_generation = generation;
         snapshot.successes += 1;
         snapshot.bundle_version = bundle_version;
@@ -455,7 +455,7 @@ impl ProcessHealthState {
         let mut snapshot = self
             .hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned");
+            .unwrap_or_else(|error| error.into_inner());
         snapshot.active_generation = 1;
         snapshot.bundle_version = bundle_version;
         snapshot.active_candidate_directory = candidate_directory;
@@ -466,7 +466,7 @@ impl ProcessHealthState {
     pub(crate) fn record_hotfix_failure(&self) {
         self.hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .failures += 1;
     }
 
@@ -478,7 +478,7 @@ impl ProcessHealthState {
         let mut snapshot = self
             .hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned");
+            .unwrap_or_else(|error| error.into_inner());
         if snapshot.operation_phase != "idle" {
             return Err(format!(
                 "Hotfix operation {} is still {}",
@@ -497,7 +497,7 @@ impl ProcessHealthState {
         let mut snapshot = self
             .hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned");
+            .unwrap_or_else(|error| error.into_inner());
         snapshot.operation_phase = "idle".to_string();
         snapshot.last_operation_error = error;
     }
@@ -506,7 +506,7 @@ impl ProcessHealthState {
         let snapshot = self
             .hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .clone();
         json!({
             "status": "ok",
@@ -530,7 +530,7 @@ impl ProcessHealthState {
     fn previous_hotfix_candidate(&self) -> Option<PathBuf> {
         self.hotfix_snapshot
             .lock()
-            .expect("Hotfix observability lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .previous_candidate_directory
             .as_deref()
             .map(PathBuf::from)
@@ -540,7 +540,7 @@ impl ProcessHealthState {
     pub(crate) fn record_initial_game_config(&self, data_fingerprint: String) {
         self.game_config_snapshot
             .lock()
-            .expect("game config observability lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .data_fingerprint = data_fingerprint;
     }
 
@@ -554,7 +554,7 @@ impl ProcessHealthState {
         let mut snapshot = self
             .game_config_snapshot
             .lock()
-            .expect("game config observability lock poisoned");
+            .unwrap_or_else(|error| error.into_inner());
         snapshot.data_fingerprint = data_fingerprint;
         snapshot.successes += 1;
         snapshot.commit_ms = commit_ms;
@@ -565,14 +565,14 @@ impl ProcessHealthState {
     pub(crate) fn record_game_config_failure(&self) {
         self.game_config_snapshot
             .lock()
-            .expect("game config observability lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .failures += 1;
     }
 
     fn observability_snapshot(&self) -> ProcessObservabilitySnapshot {
         self.observability_snapshot
             .lock()
-            .expect("observability snapshot lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
 
@@ -588,13 +588,13 @@ impl ProcessHealthState {
         *self
             .runtime_heartbeat_at
             .lock()
-            .expect("runtime heartbeat lock poisoned") = Instant::now();
+            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
     }
 
     fn runtime_heartbeat_age(&self) -> Duration {
         self.runtime_heartbeat_at
             .lock()
-            .expect("runtime heartbeat lock poisoned")
+            .unwrap_or_else(|error| error.into_inner())
             .elapsed()
     }
 

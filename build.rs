@@ -44,13 +44,37 @@ fn main() {
     println!("cargo:rerun-if-changed=src/native/navmesh_shim.h");
 
     if std::env::var_os("CARGO_FEATURE_KCP").is_some() {
+        // 先编译第一方桥接库再编译第三方库，保证 Unix 静态链接按左到右顺序解析符号。
+        // Compile the first-party shim before third-party ikcp so Unix static linkers resolve symbols left-to-right.
+        cc::Build::new()
+            .file("src/native/kcp_shim.c")
+            .include("third_party/kcp")
+            .warnings(true)
+            .compile("tiangz_kcp_shim");
+
         cc::Build::new()
             .file("third_party/kcp/ikcp.c")
-            .file("src/native/kcp_shim.c")
             .include("third_party/kcp")
             .warnings(false)
             .compile("ikcp");
     }
+
+    // 第一方导航桥接开启编译器告警，并在 MSVC 上启用 /EHsc 展开语义；第三方 Recast/Detour 保持静音。
+    // Enable compiler warnings (and MSVC /EHsc unwind semantics) on the first-party navmesh shim while keeping third-party Recast/Detour quiet.
+    let mut navmesh_shim = cc::Build::new();
+    navmesh_shim
+        .cpp(true)
+        .std("c++17")
+        .include("third_party/recastnavigation/Recast/Include")
+        .include("third_party/recastnavigation/Detour/Include")
+        .include("third_party/recastnavigation/DetourTileCache/Include")
+        .include("third_party/recastnavigation/RecastDemo/Include")
+        .file("src/native/navmesh_shim.cpp")
+        .warnings(true);
+    if navmesh_shim.get_compiler().is_like_msvc() {
+        navmesh_shim.flag("/EHsc");
+    }
+    navmesh_shim.compile("tiangz_navmesh_shim");
 
     let mut recast = cc::Build::new();
     recast
@@ -60,8 +84,7 @@ fn main() {
         .include("third_party/recastnavigation/Detour/Include")
         .include("third_party/recastnavigation/DetourTileCache/Include")
         .include("third_party/recastnavigation/RecastDemo/Include")
-        .file("third_party/recastnavigation/RecastDemo/Source/ChunkyTriMesh.cpp")
-        .file("src/native/navmesh_shim.cpp");
+        .file("third_party/recastnavigation/RecastDemo/Source/ChunkyTriMesh.cpp");
     for source in glob_sources("third_party/recastnavigation/Recast/Source") {
         recast.file(source);
     }

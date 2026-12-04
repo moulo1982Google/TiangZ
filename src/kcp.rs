@@ -92,14 +92,15 @@ impl KcpConfig {
 
 pub struct KcpSession {
     kcp: NonNull<IKcpcb>,
-    output: Box<OutputQueue>,
+    output: NonNull<OutputQueue>,
     cache: CacheReservation,
     mss: usize,
 }
 
-// KCP state has exclusive ownership and its C callback only touches the boxed
-// output queue synchronously. Moving a session between runtime worker threads
-// is safe; sharing one concurrently is not.
+// SAFETY: KCP 状态由 KcpSession 独占，且 C 回调 kcp_output 仅在持有 &mut self 的同步调用期间访问 self.output；
+// 在线程间移动 KcpSession 是安全的，但不可并发共享（未实现 Sync）。
+// SAFETY: KCP state is exclusively owned by KcpSession and the C callback kcp_output only accesses self.output
+// synchronously during &mut self calls; moving a session across threads is safe, while concurrent sharing is not (!Sync).
 unsafe impl Send for KcpSession {}
 
 impl KcpSession {
@@ -123,13 +124,28 @@ impl KcpSession {
         session_limit: usize,
     ) -> Result<Self> {
         validate_config(config)?;
-        let mut output = Box::new(OutputQueue::new(process, session_limit));
+        // SAFETY: 纯计算函数，不解引用指针，按固定 MTU 返回 C KCP 初始缓存上界。
+        // SAFETY: Pure calculation with no pointer dereference returning the pinned C KCP initial buffer bound for the MTU.
         let initial =
             usize::try_from(unsafe { ets_kcp_initial_buffer_bound(u32::from(config.mtu)) })?;
-        let cache = CacheReservation::new(&output.session, &output.process, initial)?;
-        let user = (&mut *output) as *mut OutputQueue as *mut c_void;
-        let kcp = NonNull::new(unsafe { ikcp_create(conv, user) })
-            .ok_or_else(|| anyhow::anyhow!("ikcp_create failed"))?;
+        let output_box = Box::new(OutputQueue::new(process, session_limit));
+        let cache = CacheReservation::new(&output_box.session, &output_box.process, initial)?;
+        let output_raw = Box::into_raw(output_box);
+        // SAFETY: Box::into_raw 对已分配堆对象永不返回空指针，且转为裸指针后解除 Box 的 noalias 独占别名标记。
+        // SAFETY: Box::into_raw never returns null for a heap allocation and relinquishes Box's unique noalias provenance.
+        let output = unsafe { NonNull::new_unchecked(output_raw) };
+        // SAFETY: output.as_ptr() 指向稳定堆地址，且在 ikcp_release 之后才于 Drop 中回收。
+        // SAFETY: output.as_ptr() points to a stable heap address reclaimed only in Drop after ikcp_release.
+        let Some(kcp) =
+            NonNull::new(unsafe { ikcp_create(conv, output.as_ptr().cast::<c_void>()) })
+        else {
+            // SAFETY: ikcp_create 返回空未保留该指针，此处作为唯一所有者立即回收避免泄漏。
+            // SAFETY: ikcp_create returned null without retaining the pointer; reclaim it immediately as sole owner to avoid leaking.
+            unsafe {
+                drop(Box::from_raw(output.as_ptr()));
+            }
+            bail!("ikcp_create failed");
+        };
 
         let mut session = Self {
             kcp,
@@ -137,25 +153,43 @@ impl KcpSession {
             cache,
             mss: usize::from(config.mtu) - 24,
         };
+        // SAFETY: session.kcp 由 ikcp_create 有效创建且由 session 独占。
+        // SAFETY: session.kcp is a valid, exclusively owned handle created by ikcp_create.
         unsafe {
             ikcp_setoutput(session.kcp.as_ptr(), Some(kcp_output));
         }
         session.apply_config(config)?;
-        session.reconcile_cache();
+        session.reconcile_cache()?;
         Ok(session)
     }
 
+    fn output(&self) -> &OutputQueue {
+        // SAFETY: self.output 在 KcpSession 生命周期内始终有效，且无 C 回调在当前 Rust 借用期间运行。
+        // SAFETY: self.output remains valid for the lifetime of KcpSession and no C callback executes during this Rust borrow.
+        unsafe { self.output.as_ref() }
+    }
+
+    fn output_mut(&mut self) -> &mut OutputQueue {
+        // SAFETY: &mut self 保证对 self.output 的独占访问，且该可变借用不会跨越任何可能触发 kcp_output 的 C 调用。
+        // SAFETY: &mut self guarantees exclusive access to self.output and this mutable borrow never spans any C call that can invoke kcp_output.
+        unsafe { self.output.as_mut() }
+    }
+
     pub fn send(&mut self, payload: &[u8]) -> Result<()> {
-        self.output.check()?;
+        self.output().check()?;
         let length = c_int::try_from(payload.len())?;
+        // SAFETY: self.kcp 有效且本调用只读取 C 状态计算发送后的缓冲上界。
+        // SAFETY: self.kcp is valid and this call only reads C state to compute the post-send buffer bound.
         let bound = unsafe { ets_kcp_send_buffer_bound(self.kcp.as_ptr(), length as u32) };
         if bound == 0 {
             bail!("KCP message exceeds the pinned implementation's fragment limit");
         }
         self.cache.resize(usize::try_from(bound)?)?;
+        // SAFETY: self.kcp 有效，payload 切片在调用期间可读且长度为 length，且此时未持有任何 OutputQueue 引用。
+        // SAFETY: self.kcp is valid, payload is readable for length bytes during the call, and no OutputQueue reference is live.
         let result =
             unsafe { ikcp_send(self.kcp.as_ptr(), payload.as_ptr().cast::<c_char>(), length) };
-        self.reconcile_cache();
+        self.reconcile_cache()?;
         if result < 0 {
             bail!("ikcp_send failed with code {result}");
         }
@@ -163,11 +197,15 @@ impl KcpSession {
     }
 
     pub fn input(&mut self, datagram: &[u8]) -> Result<()> {
-        self.output.check()?;
+        self.output().check()?;
         let length = c_long::try_from(datagram.len())?;
         let pushes = input_push_count(datagram, self.mss)?;
+        // SAFETY: self.kcp 有效且本调用仅读取 C 状态估算接收缓冲上界。
+        // SAFETY: self.kcp is valid and this call only reads C state to estimate the receive buffer bound.
         let bound = unsafe { ets_kcp_input_buffer_bound(self.kcp.as_ptr(), pushes) };
         self.cache.resize(usize::try_from(bound)?)?;
+        // SAFETY: self.kcp 有效，datagram 在调用期间有效且长度为 length，且未持有任何 OutputQueue 引用。
+        // SAFETY: self.kcp is valid, datagram is valid for length bytes during the call, and no OutputQueue reference is live.
         let result = unsafe {
             ikcp_input(
                 self.kcp.as_ptr(),
@@ -175,7 +213,7 @@ impl KcpSession {
                 length,
             )
         };
-        self.reconcile_cache();
+        self.reconcile_cache()?;
         if result < 0 {
             bail!("ikcp_input rejected datagram with code {result}");
         }
@@ -184,22 +222,30 @@ impl KcpSession {
 
     /// 输出回调拒绝须显式终结 Session，不允许静默丢掉可靠报文。 / Output callback rejection terminates the session explicitly instead of silently losing reliable data.
     pub fn update(&mut self, now_ms: u32) -> Result<()> {
-        self.output.check()?;
+        self.output().check()?;
+        // SAFETY: self.kcp 有效且此时无任何 Rust 对 OutputQueue 的借用存活，C 同步回调 kcp_output 可安全独占访问 user。
+        // SAFETY: self.kcp is valid and no Rust borrow of OutputQueue is live, so C's synchronous kcp_output callback has exclusive access to user.
         unsafe { ikcp_update(self.kcp.as_ptr(), now_ms) };
-        self.output.check()
+        self.output().check()
     }
 
     pub fn next_update_ms(&self, now_ms: u32) -> u32 {
+        // SAFETY: self.kcp 有效且 ikcp_check 仅只读检查下一次刷新时刻，不触发回调。
+        // SAFETY: self.kcp is valid and ikcp_check performs a read-only check without invoking callbacks.
         unsafe { ikcp_check(self.kcp.as_ptr(), now_ms) }
     }
 
     pub fn receive(&mut self) -> Result<Option<Vec<u8>>> {
-        self.output.check()?;
+        self.output().check()?;
+        // SAFETY: self.kcp 有效且 ikcp_peeksize 只读取队首可读消息长度。
+        // SAFETY: self.kcp is valid and ikcp_peeksize only inspects the next readable message length.
         let length = unsafe { ikcp_peeksize(self.kcp.as_ptr()) };
         if length < 0 {
             return Ok(None);
         }
         let mut payload = vec![0_u8; usize::try_from(length)?];
+        // SAFETY: self.kcp 有效，payload 缓冲区至少有 length 字节可写，且未持有 OutputQueue 引用。
+        // SAFETY: self.kcp is valid, payload has at least length writable bytes, and no OutputQueue reference is live.
         let received = unsafe {
             ikcp_recv(
                 self.kcp.as_ptr(),
@@ -207,7 +253,7 @@ impl KcpSession {
                 length,
             )
         };
-        self.reconcile_cache();
+        self.reconcile_cache()?;
         if received < 0 {
             bail!("ikcp_recv failed with code {received}");
         }
@@ -217,20 +263,34 @@ impl KcpSession {
 
     /// 返回的字节（含克隆/切片）保留额度至最后引用释放。 / Returned bytes, clones and slices retain their quota until the final reference drops.
     pub fn take_output(&mut self) -> Option<Bytes> {
-        self.output.datagrams.pop_front()
+        self.output_mut().datagrams.pop_front()
     }
 
-    fn reconcile_cache(&mut self) {
+    fn reconcile_cache(&mut self) -> Result<()> {
+        // SAFETY: self.kcp 有效且本调用只读取 C 当前缓冲占用上界。
+        // SAFETY: self.kcp is valid and this call only reads C's current buffer bound.
         let bound = unsafe { ets_kcp_buffer_bound(self.kcp.as_ptr()) };
-        self.cache
-            .shrink_to(usize::try_from(bound).expect("admitted KCP cache fits usize"));
+        let result = usize::try_from(bound)
+            .map_err(|_| anyhow::anyhow!("KCP cache bound overflowed usize: {bound}"))
+            .and_then(|bytes| self.cache.shrink_to(bytes));
+        if let Err(error) = &result {
+            let output = self.output_mut();
+            if output.failure.is_none() {
+                output.failure = Some(error.to_string());
+            }
+        }
+        result
     }
 
     fn apply_config(&mut self, config: KcpConfig) -> Result<()> {
+        // SAFETY: self.kcp 有效且由 &mut self 独占，配置参数已由 validate_config 校验。
+        // SAFETY: self.kcp is valid and exclusively owned via &mut self; parameters were checked by validate_config.
         let mtu_result = unsafe { ikcp_setmtu(self.kcp.as_ptr(), c_int::from(config.mtu)) };
         if mtu_result < 0 {
             bail!("ikcp_setmtu failed with code {mtu_result}");
         }
+        // SAFETY: self.kcp 有效且窗口大小非零，无 OutputQueue 引用存活。
+        // SAFETY: self.kcp is valid with non-zero windows and no OutputQueue reference is live.
         let window_result = unsafe {
             ikcp_wndsize(
                 self.kcp.as_ptr(),
@@ -241,6 +301,8 @@ impl KcpSession {
         if window_result < 0 {
             bail!("ikcp_wndsize failed with code {window_result}");
         }
+        // SAFETY: self.kcp 有效且 nodelay 参数在合法范围内。
+        // SAFETY: self.kcp is valid and nodelay parameters are within valid ranges.
         let nodelay_result = unsafe {
             ikcp_nodelay(
                 self.kcp.as_ptr(),
@@ -253,6 +315,8 @@ impl KcpSession {
         if nodelay_result < 0 {
             bail!("ikcp_nodelay failed with code {nodelay_result}");
         }
+        // SAFETY: self.kcp 有效且 min_rto_ms 非零。
+        // SAFETY: self.kcp is valid and min_rto_ms is non-zero.
         unsafe {
             ets_kcp_set_min_rto(self.kcp.as_ptr(), u32::from(config.min_rto_ms));
         }
@@ -261,13 +325,24 @@ impl KcpSession {
 
     #[cfg(test)]
     fn min_rto_ms(&self) -> u32 {
+        // SAFETY: self.kcp 有效且仅读取 rx_minrto 字段。
+        // SAFETY: self.kcp is valid and only reads the rx_minrto field.
         unsafe { ets_kcp_get_min_rto(self.kcp.as_ptr()) }
     }
 }
 
 impl Drop for KcpSession {
     fn drop(&mut self) {
+        // 先释放 C 侧句柄再释放 OutputQueue，确保 C 侧不会保留悬垂 user 指针。
+        // Release the C handle before freeing OutputQueue so C never retains a dangling user pointer.
+        // SAFETY: self.kcp 由 ikcp_create 创建并独占，仅在此处释放一次。
+        // SAFETY: self.kcp was exclusively created by ikcp_create and is released once here.
         unsafe { ikcp_release(self.kcp.as_ptr()) };
+        // SAFETY: self.output 来自 Box::into_raw，此时 C 句柄已销毁且无任何 Rust 借用存活，独占回收。
+        // SAFETY: self.output came from Box::into_raw; the C handle is now destroyed and no Rust borrows remain, so reclamation is exclusive.
+        unsafe {
+            drop(Box::from_raw(self.output.as_ptr()));
+        }
     }
 }
 
@@ -296,12 +371,18 @@ unsafe extern "C" fn kcp_output(
     if user.is_null() {
         return -1;
     }
+    // SAFETY: user 是 KcpSession::new_with_limits 通过 Box::into_raw 分配的 OutputQueue；
+    // 调用发生于持有 &mut self 的同步 ikcp_update/ikcp_flush 期间，此时 Rust 侧无任何对 OutputQueue 的借用存活。
+    // SAFETY: user is the OutputQueue allocated via Box::into_raw in KcpSession::new_with_limits;
+    // this callback runs synchronously inside ikcp_update/ikcp_flush under &mut self while no Rust borrow of OutputQueue exists.
     let output = unsafe { &mut *user.cast::<OutputQueue>() };
     if buffer.is_null() || length < 0 {
         output.failure = Some("invalid C output buffer".into());
         return -1;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: 上方已确认 buffer 非空且 length >= 0，ikcp 保证该缓冲区在回调返回前至少可读 length 字节。
+        // SAFETY: buffer is verified non-null and length >= 0 above; ikcp guarantees at least length readable bytes for the duration of the callback.
         let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length as usize) };
         output.push(bytes)
     }));
@@ -327,7 +408,8 @@ fn input_push_count(mut datagram: &[u8], mss: usize) -> Result<u32> {
     }
     let mut pushes = 0_u32;
     while datagram.len() >= 24 {
-        let length = u32::from_le_bytes(datagram[20..24].try_into().unwrap()) as usize;
+        let length =
+            u32::from_le_bytes([datagram[20], datagram[21], datagram[22], datagram[23]]) as usize;
         if length > datagram.len() - 24 {
             bail!("KCP segment payload is truncated");
         }
