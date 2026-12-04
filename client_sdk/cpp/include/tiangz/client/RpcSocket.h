@@ -1,12 +1,14 @@
 #pragma once
 
-#include <chrono>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -56,32 +58,49 @@ class RpcSocket final {
     if (!IsConnected()) throw std::runtime_error("RPC socket is not connected");
     const auto rpcId = AllocateRpcId();
     request.rpcId = rpcId;
+    const auto requestFrame = PackFrame(descriptor.requestCode, TRequestCodec::Encode(request));
     Pending pending;
     pending.responseCode = descriptor.responseCode;
     pending.deadline = Clock::now() + timeout;
     std::function<void(TResponse)> success = std::forward<TSuccess>(onSuccess);
     ErrorHandler reject = std::forward<TFailure>(onError);
     pending.resolve = [rpcId, name = std::string(descriptor.name),
-                       success = std::move(success), reject](const Bytes& frame) {
+                       success = std::move(success), reject](const Bytes& responseFrame) {
+      std::optional<TResponse> decoded;
       try {
-        auto response = TResponseCodec::Decode(FramePayload(frame));
+        auto response = TResponseCodec::Decode(FramePayload(responseFrame));
         if (!response.rpcId.has_value() || *response.rpcId != rpcId) {
           throw std::runtime_error(name + " response rpcId mismatch");
         }
         if (response.error.value_or(0) != 0) {
           throw std::runtime_error(response.message.value_or(name));
         }
-        success(std::move(response));
+        decoded.emplace(std::move(response));
       } catch (const std::exception& error) {
         reject(error.what());
+        return;
+      } catch (...) {
+        reject(name + " response decode failed");
+        return;
       }
+      success(std::move(*decoded));
     };
     pending.reject = std::move(reject);
     pending_[rpcId] = std::move(pending);
-    if (!transport_->Send(PackFrame(descriptor.requestCode, TRequestCodec::Encode(request)))) {
-      auto failed = std::move(pending_.at(rpcId));
+    bool sent = false;
+    try {
+      sent = transport_->Send(requestFrame);
+    } catch (...) {
       pending_.erase(rpcId);
-      failed.reject("transport rejected RPC frame");
+      throw;
+    }
+    if (!sent) {
+      const auto iterator = pending_.find(rpcId);
+      if (iterator != pending_.end()) {
+        auto failed = std::move(iterator->second);
+        pending_.erase(iterator);
+        failed.reject("transport rejected RPC frame");
+      }
     }
     return rpcId;
   }
@@ -190,6 +209,8 @@ class RpcSocket final {
       }
     } catch (const std::exception& error) {
       if (errorHandler_) errorHandler_(error.what());
+    } catch (...) {
+      if (errorHandler_) errorHandler_("unknown handler error");
     }
   }
 
@@ -250,8 +271,9 @@ class RpcSocket final {
   }
 
   void RejectAll(const std::string& reason) {
-    for (auto& [_, pending] : pending_) pending.reject(reason);
+    auto pending = std::move(pending_);
     pending_.clear();
+    for (auto& [_, call] : pending) call.reject(reason);
   }
 
   std::unique_ptr<IClientTransport> transport_;

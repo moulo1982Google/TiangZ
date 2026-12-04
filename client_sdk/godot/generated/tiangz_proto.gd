@@ -14,38 +14,59 @@ class ProtoReader:
 
 	var data: PackedByteArray
 	var offset: int = 0
+	var corrupted: bool = false
 
 	func _init(bytes: PackedByteArray = PackedByteArray()) -> void:
 		data = bytes
 
+	func _fail(reason: String) -> void:
+		offset = data.size()
+		if corrupted:
+			return
+		corrupted = true
+		push_error("ProtoReader: " + reason)
+
 	func eof() -> bool:
-		return offset >= data.size()
+		return corrupted or offset >= data.size()
 
 	func tag() -> Dictionary:
 		var value := varint()
-		return {"field": value >> 3, "wire": value & 7}
+		if corrupted:
+			return {"field": 0, "wire": 0}
+		var field := value >> 3
+		if field <= 0:
+			_fail("invalid protobuf field number: %d" % field)
+			return {"field": 0, "wire": 0}
+		return {"field": field, "wire": value & 7}
 
 	func varint() -> int:
 		var value: int = 0
 		var shift: int = 0
-		while offset < data.size() and shift <= 63:
+		while shift <= 63:
+			if offset >= data.size():
+				_fail("truncated varint")
+				return 0
 			var current := int(data[offset])
 			offset += 1
+			if shift == 63 and ((current & 0x80) != 0 or (current & 0x7e) != 0):
+				_fail("varint overflow")
+				return 0
 			value |= (current & 0x7f) << shift
 			if (current & 0x80) == 0:
 				return value
 			shift += 7
-		return value
+		_fail("varint too long")
+		return 0
 
 	func sint32() -> int:
-		var value := varint()
+		var value := varint() & 0xffffffff
 		return (value >> 1) ^ -(value & 1)
 
 	func uint32() -> int:
 		return varint() & 0xffffffff
 
 	func int32() -> int:
-		var value := varint()
+		var value := varint() & 0xffffffff
 		if value & 0x80000000:
 			return value - 0x100000000
 		return value
@@ -64,13 +85,18 @@ class ProtoReader:
 
 	func bytes_value() -> PackedByteArray:
 		var length := varint()
+		if corrupted:
+			return PackedByteArray()
+		if length < 0 or length > data.size() - offset:
+			_fail("invalid length-delimited field length: %d" % length)
+			return PackedByteArray()
 		var start := offset
-		offset = mini(offset + length, data.size())
+		offset += length
 		return data.slice(start, offset)
 
 	func float32() -> float:
-		if offset + 4 > data.size():
-			offset = data.size()
+		if 4 > data.size() - offset:
+			_fail("truncated float32")
 			return 0.0
 		var buffer := StreamPeerBuffer.new()
 		buffer.big_endian = false
@@ -79,8 +105,8 @@ class ProtoReader:
 		return buffer.get_float()
 
 	func float64() -> float:
-		if offset + 8 > data.size():
-			offset = data.size()
+		if 8 > data.size() - offset:
+			_fail("truncated float64")
 			return 0.0
 		var buffer := StreamPeerBuffer.new()
 		buffer.big_endian = false
@@ -93,14 +119,25 @@ class ProtoReader:
 			0:
 				varint()
 			1:
-				offset = mini(offset + 8, data.size())
+				if 8 > data.size() - offset:
+					_fail("truncated 64-bit field")
+					return
+				offset += 8
 			2:
 				var length := varint()
-				offset = mini(offset + length, data.size())
+				if corrupted:
+					return
+				if length < 0 or length > data.size() - offset:
+					_fail("invalid skipped length-delimited field length: %d" % length)
+					return
+				offset += length
 			5:
-				offset = mini(offset + 4, data.size())
+				if 4 > data.size() - offset:
+					_fail("truncated 32-bit field")
+					return
+				offset += 4
 			_:
-				offset = data.size()
+				_fail("unsupported protobuf wire type: %d" % wire)
 
 static func frame(msg_code: int, payload: PackedByteArray) -> PackedByteArray:
 	var result := PackedByteArray()
@@ -171,7 +208,7 @@ static func varint(out: PackedByteArray, value: int) -> void:
 		for _index in range(9):
 			out.append(int(current & 0x7f) | 0x80)
 			current >>= 7
-		out.append(int(current) & 0x7f)
+		out.append(int(current) & 0x01)
 		return
 	while current >= 0x80:
 		out.append(int(current & 0x7f) | 0x80)
@@ -182,8 +219,13 @@ static func decode_rpc_id(payload: PackedByteArray) -> int:
 	var reader := ProtoReader.new(payload)
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return 0
 		if tag.field == 90 and tag.wire == 0:
-			return reader.varint()
+			var rpc_id := reader.varint()
+			if reader.corrupted:
+				return 0
+			return rpc_id
 		reader.skip(tag.wire)
 	return 0
 
@@ -192,14 +234,27 @@ static func decode_error(payload: PackedByteArray) -> Dictionary:
 	var result := {"rpc_id": 0, "error": 0, "message": ""}
 	while not reader.eof():
 		var tag := reader.tag()
+		if reader.corrupted:
+			return {}
 		match tag.field:
 			90:
-				result.rpc_id = reader.varint()
+				if tag.wire == 0:
+					result.rpc_id = reader.varint()
+				else:
+					reader.skip(tag.wire)
 			91:
-				result.error = reader.varint()
+				if tag.wire == 0:
+					result.error = reader.varint()
+				else:
+					reader.skip(tag.wire)
 			92:
-				result.message = reader.string_value()
+				if tag.wire == 2:
+					result.message = reader.string_value()
+				else:
+					reader.skip(tag.wire)
 			_:
 				reader.skip(tag.wire)
+	if reader.corrupted:
+		return {}
 	return result
 

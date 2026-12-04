@@ -184,7 +184,7 @@ function emitRuntimeHelpers(lines) {
     "\t\tfor _index in range(9):",
     "\t\t\tout.append(int(current & 0x7f) | 0x80)",
     "\t\t\tcurrent >>= 7",
-    "\t\tout.append(int(current) & 0x7f)",
+    "\t\tout.append(int(current) & 0x01)",
     "\t\treturn",
     "\twhile current >= 0x80:",
     "\t\tout.append(int(current & 0x7f) | 0x80)",
@@ -195,8 +195,13 @@ function emitRuntimeHelpers(lines) {
     "\tvar reader := ProtoReader.new(payload)",
     "\twhile not reader.eof():",
     "\t\tvar tag := reader.tag()",
+    "\t\tif reader.corrupted:",
+    "\t\t\treturn 0",
     "\t\tif tag.field == 90 and tag.wire == 0:",
-    "\t\t\treturn reader.varint()",
+    "\t\t\tvar rpc_id := reader.varint()",
+    "\t\t\tif reader.corrupted:",
+    "\t\t\t\treturn 0",
+    "\t\t\treturn rpc_id",
     "\t\treader.skip(tag.wire)",
     "\treturn 0",
     "",
@@ -205,15 +210,28 @@ function emitRuntimeHelpers(lines) {
     "\tvar result := {\"rpc_id\": 0, \"error\": 0, \"message\": \"\"}",
     "\twhile not reader.eof():",
     "\t\tvar tag := reader.tag()",
+    "\t\tif reader.corrupted:",
+    "\t\t\treturn {}",
     "\t\tmatch tag.field:",
     "\t\t\t90:",
-    "\t\t\t\tresult.rpc_id = reader.varint()",
+    "\t\t\t\tif tag.wire == 0:",
+    "\t\t\t\t\tresult.rpc_id = reader.varint()",
+    "\t\t\t\telse:",
+    "\t\t\t\t\treader.skip(tag.wire)",
     "\t\t\t91:",
-    "\t\t\t\tresult.error = reader.varint()",
+    "\t\t\t\tif tag.wire == 0:",
+    "\t\t\t\t\tresult.error = reader.varint()",
+    "\t\t\t\telse:",
+    "\t\t\t\t\treader.skip(tag.wire)",
     "\t\t\t92:",
-    "\t\t\t\tresult.message = reader.string_value()",
+    "\t\t\t\tif tag.wire == 2:",
+    "\t\t\t\t\tresult.message = reader.string_value()",
+    "\t\t\t\telse:",
+    "\t\t\t\t\treader.skip(tag.wire)",
     "\t\t\t_:",
     "\t\t\t\treader.skip(tag.wire)",
+    "\tif reader.corrupted:",
+    "\t\treturn {}",
     "\treturn result",
     "",
   );
@@ -231,9 +249,9 @@ function emitCodec(lines, entry, messages) {
   lines.push(`static func decode_${functionName}(payload: PackedByteArray) -> Dictionary:`);
   lines.push("\tvar reader := ProtoReader.new(payload)");
   lines.push(`\tvar result := ${dictionaryDefaults(entry.fields)}`);
-  lines.push("\twhile not reader.eof():", "\t\tvar tag := reader.tag()", "\t\tmatch tag.field:");
+  lines.push("\twhile not reader.eof():", "\t\tvar tag := reader.tag()", "\t\tif reader.corrupted:", "\t\t\treturn {}", "\t\tmatch tag.field:");
   for (const field of entry.fields) emitDecoderField(lines, field, messages);
-  lines.push("\t\t\t_:", "\t\t\t\treader.skip(tag.wire)", "\treturn result", "");
+  lines.push("\t\t\t_:", "\t\t\t\treader.skip(tag.wire)", "\tif reader.corrupted:", "\t\treturn {}", "\treturn result", "");
 }
 
 function emitEncoderField(lines, field, messages) {

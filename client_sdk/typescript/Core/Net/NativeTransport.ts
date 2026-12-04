@@ -34,6 +34,7 @@ class NativeClientTransport implements ClientTransport {
   private listener?: ClientTransportListener;
   private pumpTimer?: ReturnType<typeof setInterval>;
   private connecting?: Promise<void>;
+  private cancelConnect?: (error: Error) => void;
 
   constructor(
     readonly endpoint: ClientEndpoint,
@@ -52,38 +53,89 @@ class NativeClientTransport implements ClientTransport {
     if (this.connected) return Promise.resolve();
     if (this.connecting) return this.connecting;
 
-    this.handle = this.api.create(
-      this.endpoint.transport,
-      this.endpoint.host,
-      this.endpoint.port,
-    );
-    if (this.handle <= 0) {
+    let handle: number;
+    try {
+      handle = this.api.create(
+        this.endpoint.transport,
+        this.endpoint.host,
+        this.endpoint.port,
+      );
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    if (handle <= 0) {
       return Promise.reject(new Error(`创建 Native ${this.endpoint.transport} 连接失败`));
     }
+    this.handle = handle;
+    this.currentState = 0;
 
-    this.connecting = new Promise((resolve, reject) => {
-      const pump = () => {
-        this.currentState = this.api.state(this.handle);
-        for (const frame of this.api.poll(this.handle)) {
-          this.listener?.onMessage(new Uint8Array(frame));
+    let settled = false;
+    let closed = false;
+    const pending = new Promise<void>((resolve, reject) => {
+      const fail = (cause: unknown) => {
+        if (closed) return;
+        closed = true;
+        const error = cause instanceof Error ? cause : new Error(String(cause));
+        this.stopPump();
+        this.connecting = undefined;
+        this.cancelConnect = undefined;
+        this.currentState = 2;
+        const currentHandle = this.handle;
+        this.handle = 0;
+        if (currentHandle > 0) {
+          try {
+            this.api.close(currentHandle);
+          } catch {
+            // 清理已失效句柄失败时仍需上报原始连接异常。 / Ignore secondary close errors so the original failure is still surfaced.
+          }
         }
-        if (this.currentState === 1) {
-          this.connecting = undefined;
-          resolve();
-        } else if (this.currentState >= 2) {
-          const error = new Error(
-            this.api.error(this.handle) || `${this.endpoint.transport} 连接已关闭`,
-          );
-          this.stopPump();
-          this.connecting = undefined;
+        if (!settled) {
+          settled = true;
           reject(error);
-          this.listener?.onClose(error);
+        }
+        this.listener?.onClose(error);
+      };
+      this.cancelConnect = (error) => {
+        closed = true;
+        this.connecting = undefined;
+        this.cancelConnect = undefined;
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      };
+      const pump = () => {
+        if (closed || this.handle <= 0) {
+          this.stopPump();
+          return;
+        }
+        try {
+          this.currentState = this.api.state(this.handle);
+          for (const frame of this.api.poll(this.handle)) {
+            if (closed || this.handle <= 0) return;
+            this.listener?.onMessage(new Uint8Array(frame));
+          }
+          if (closed || this.handle <= 0) return;
+          if (this.currentState === 1) {
+            if (!settled) {
+              settled = true;
+              this.connecting = undefined;
+              this.cancelConnect = undefined;
+              resolve();
+            }
+          } else if (this.currentState >= 2) {
+            const detail = this.api.error(this.handle);
+            fail(new Error(detail || `${this.endpoint.transport} 连接已关闭`));
+          }
+        } catch (error) {
+          fail(error);
         }
       };
       this.pumpTimer = setInterval(pump, 10);
       pump();
     });
-    return this.connecting;
+    if (!settled) this.connecting = pending;
+    return pending;
   }
 
   send(frame: Uint8Array): void {
@@ -94,9 +146,14 @@ class NativeClientTransport implements ClientTransport {
 
   close(): void {
     this.stopPump();
-    if (this.handle > 0) this.api.close(this.handle);
+    const handle = this.handle;
     this.handle = 0;
     this.currentState = 2;
+    this.connecting = undefined;
+    const cancel = this.cancelConnect;
+    this.cancelConnect = undefined;
+    if (handle > 0) this.api.close(handle);
+    cancel?.(new Error(`${this.endpoint.transport} 连接已关闭`));
   }
 
   private stopPump(): void {

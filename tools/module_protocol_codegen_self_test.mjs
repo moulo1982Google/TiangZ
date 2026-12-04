@@ -26,6 +26,11 @@ try {
   if (!godotSource.includes("class ProtoReader:") || godotSource.includes("TzProtoReader")) {
     throw new Error("module Godot SDK still depends on a demo/global reader");
   }
+  assert.ok(godotSource.includes("var corrupted: bool = false"), "Godot ProtoReader missing corrupted flag");
+  assert.ok(godotSource.includes("if length < 0 or length > data.size() - offset:"), "Godot ProtoReader missing negative/truncated length check");
+  assert.ok(godotSource.includes("if shift == 63 and ((current & 0x80) != 0 or (current & 0x7e) != 0):"), "Godot ProtoReader missing 10th-byte overflow check");
+  assert.ok(godotSource.includes("out.append(int(current) & 0x01)"), "Godot negative varint encoder must mask 10th byte to 0x01");
+  assert.ok(godotSource.includes("if reader.corrupted:\n\t\treturn {}"), "Godot decoders must return {} when reader is corrupted");
   const schema = JSON.parse(await readFile(path.join(moduleRoot, "proto", "schema.lock.json"), "utf8"));
   const compact = schema.entries.find(e => e.name === "CompactShop");
   if (JSON.stringify(compact?.fields.map(f=>f.name)) !== JSON.stringify(["npc_id","name","prices","note"])) throw new Error("compact message fields were silently omitted or comments parsed as fields");
@@ -252,12 +257,45 @@ func _initialize() -> void:
 \tvar second := Other.ProtoReader.new(payload)
 \tfirst.tag()
 \tassert(first.offset > 0 and second.offset == 0)
+\tvar signed_payload := Cards.encode_signed_numbers({"delta": -42, "balance": -9000000000000, "raw": PackedByteArray([1, 2, 3])})
+\tvar signed_decoded := Cards.decode_signed_numbers(signed_payload)
+\tassert(signed_decoded.delta == -42 and signed_decoded.balance == -9000000000000 and signed_decoded.raw == PackedByteArray([1, 2, 3]))
+\tvar min_signed := Cards.decode_signed_numbers(Cards.encode_signed_numbers({"delta": -2147483648, "balance": -9223372036854775807 - 1}))
+\tassert(min_signed.delta == -2147483648 and min_signed.balance == -9223372036854775807 - 1)
 \tprint("MODULE_GODOT_STANDALONE_OK")
 \tquit()
 `);
   const result = await runProcess(godot, ["--headless", "--path", project, "--script", "res://smoke.gd", "--quit-after", "60"]);
   if (!result.includes("MODULE_GODOT_STANDALONE_OK") || /(?:SCRIPT ERROR|ERROR):/.test(result)) {
     throw new Error(`standalone Godot SDK runtime failed:\n${result}`);
+  }
+  await writeFile(path.join(project, "corrupted.gd"), `extends SceneTree
+const Cards = preload("res://CardsProto.gd")
+func _initialize() -> void:
+\t# 负长度 10 字节 varint (-1) 必须立即终止并返回 {}，不得回退游标死循环。
+\tvar neg_len := PackedByteArray([0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
+\tassert(Cards.decode_c2s_cards_ping(neg_len) == {})
+\tvar neg_skip := PackedByteArray([0x7a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
+\tassert(Cards.decode_c2s_cards_ping(neg_skip) == {})
+\t# 截断的字符串与字节字段不得返回半解码字典。
+\tvar partial := Cards.encode_compact_shop({"npc_id": 77})
+\tpartial.append_array(PackedByteArray([0x12, 0x0a, 0x61, 0x62]))
+\tassert(Cards.decode_compact_shop(partial) == {})
+\tvar truncated_bytes := PackedByteArray([0x1a, 0x08, 0x01, 0x02])
+\tassert(Cards.decode_signed_numbers(truncated_bytes) == {})
+\t# 超过 64 位 varint、未知 wire 类型、截断 rpc/error 负载均须拒绝。
+\tvar overflow_varint := PackedByteArray([0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02])
+\tassert(Cards.decode_signed_numbers(overflow_varint) == {})
+\tvar bad_wire := PackedByteArray([0x0b])
+\tassert(Cards.decode_c2s_cards_ping(bad_wire) == {})
+\tassert(Cards.decode_rpc_id(PackedByteArray([0xd0, 0x05, 0x80])) == 0)
+\tassert(Cards.decode_error(PackedByteArray([0xd0, 0x05, 0x01, 0xe2, 0x05, 0x05, 0x61])) == {})
+\tprint("MODULE_GODOT_CORRUPTED_OK")
+\tquit()
+`);
+  const corrupted = await runProcess(godot, ["--headless", "--path", project, "--script", "res://corrupted.gd", "--quit-after", "60"]);
+  if (!corrupted.includes("MODULE_GODOT_CORRUPTED_OK") || /SCRIPT ERROR:/.test(corrupted) || !/ERROR: ProtoReader:/.test(corrupted)) {
+    throw new Error(`standalone Godot SDK corrupted-payload check failed:\n${corrupted}`);
   }
   // 独立 SDK 实跑之后再引入旧示例入口，避免全局类掩盖独立依赖缺失。
   // Add the legacy alias only after standalone validation, so global classes cannot mask missing dependencies.
@@ -307,7 +345,7 @@ async function writeFixture() {
   await writeFile(path.join(moduleRoot, "src", "model", "index.ts"), "export {};\n", "utf8");
   await writeFile(path.join(moduleRoot, "src", "hotfix", "index.ts"), "export {};\n", "utf8");
   await writeFile(protoFile, `syntax = "proto3";\n\npackage cards;\n\n//ResponseType S2C_CardsPing\n// @ets.msg protocol=Cards method=Ping\nmessage C2S_CardsPing // IRequest\n{\n  string text = 1;\n}\n\nmessage S2C_CardsPing // IResponse\n{\n  string greeting = 1;\n}\n`, "utf8");
-  await writeFile(protoFile, (await readFile(protoFile,"utf8")) + '\nmessage CompactShop { uint32 npc_id = 1; string name = 2; /* uint32 ghost = 99; */ repeated uint32 prices = 3;\n // string fake = 98;\n string note = 4 [deprecated = true]; }\n');
+  await writeFile(protoFile, (await readFile(protoFile,"utf8")) + '\nmessage CompactShop { uint32 npc_id = 1; string name = 2; /* uint32 ghost = 99; */ repeated uint32 prices = 3;\n // string fake = 98;\n string note = 4 [deprecated = true]; }\n\nmessage SignedNumbers {\n  int32 delta = 1;\n  int64 balance = 2;\n  bytes raw = 3;\n}\n');
   await writeFile(path.join(moduleRoot, "tiangz.module.json"), `${JSON.stringify({
     formatVersion: 1,
     id: "org.example.cards",

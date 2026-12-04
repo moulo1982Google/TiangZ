@@ -98,6 +98,7 @@ public readonly struct ClientEndpoint
 public sealed class ClientRpcException : Exception
 {
     public ClientRpcException(string message) : base(message) { }
+    public ClientRpcException(string message, Exception? innerException) : base(message, innerException) { }
 }
 
 public delegate Task<TResponse> RpcCall<TRequest, TResponse>(

@@ -250,7 +250,14 @@ export class RpcSocket {
         reject(new ClientRpcTimeoutError(rpcId, timeoutMs));
       }, timeoutMs);
       this.pending.set(rpcId, { responseCode, resolve, reject, timer });
-      this.transport.send(frame);
+      try {
+        this.transport.send(frame);
+      } catch (error) {
+        clearTimeout(timer);
+        if (this.pending.delete(rpcId)) {
+          reject(error);
+        }
+      }
     });
   }
 
