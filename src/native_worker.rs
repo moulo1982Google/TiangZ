@@ -84,12 +84,25 @@ struct JobGuard<'a> {
     state: &'a Arc<Shared>,
     started: Instant,
     reply: Option<oneshot::Sender<Result<String, String>>>,
-    completed: bool,
+    result: Option<Result<String, String>>,
 }
 
 impl JobGuard<'_> {
+    /// 存入计算结果并交由 Drop 统一结算统计、回传结果与唤醒主循环。
+    /// Stores the compute result and lets Drop settle stats, deliver the reply, and wake the main loop once.
     fn finish(mut self, result: Result<String, String>) {
-        self.completed = true;
+        self.result = Some(result);
+    }
+}
+
+impl Drop for JobGuard<'_> {
+    /// 统一归还计数、交付结果并唤醒等待方；即使捕获的自定义 panic payload 在 Drop 时二次 panic，也会按 panic 失败结算。
+    /// Settles stats, delivers the reply, and wakes waiters once; even if dropping a custom panic payload panics again, settles as a panic error.
+    fn drop(&mut self) {
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err("native worker computation panicked".into()));
         {
             let mut stats = lock_unpoisoned(&self.state.stats);
             stats.compute_micros = stats
@@ -105,31 +118,6 @@ impl JobGuard<'_> {
         }
         // 结果已可取后再叫醒主循环，空闲 Process 无需等到下一个 idle tick。
         // Wake the loop only after the result is observable so an idle Process need not wait for the next idle tick.
-        crate::host_wake::notify_async_result();
-        self.state.changed.notify_waiters();
-    }
-}
-
-impl Drop for JobGuard<'_> {
-    /// 即使捕获的自定义 panic payload 在 Drop 时二次 panic，仍由守卫归还计数、交付失败并唤醒等待方。
-    /// Even if dropping a custom panic payload panics again, this guard still settles stats, delivers an error, and wakes waiters.
-    fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        {
-            let mut stats = lock_unpoisoned(&self.state.stats);
-            stats.compute_micros = stats
-                .compute_micros
-                .saturating_add(self.started.elapsed().as_micros() as u64);
-            stats.running = false;
-            stats.pending = stats.pending.saturating_sub(1);
-            stats.completed = stats.completed.saturating_add(1);
-            stats.failed = stats.failed.saturating_add(1);
-        }
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(Err("native worker computation panicked".into()));
-        }
         crate::host_wake::notify_async_result();
         self.state.changed.notify_waiters();
     }
@@ -176,7 +164,7 @@ impl Worker {
                         state: &state,
                         started,
                         reply: Some(reply),
-                        completed: false,
+                        result: None,
                     };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // 业务错误也会跨V8边界；超限用固定诊断替换，panic诊断保持独立。

@@ -328,3 +328,42 @@ test("NativeTransport poll throw surfaces ClientConnectionClosedError through Rp
   vi.advanceTimersByTime(100);
   expect(pollCalls).toBe(2);
 });
+
+test("NativeTransport close still rejects pending connect when api.close throws and closes handle once", async () => {
+  vi.useFakeTimers();
+  vi.resetModules();
+
+  const closedHandles: number[] = [];
+
+  globalWithNative.__tiangzNativeSocket = {
+    supports: (kind) => kind === "tcp",
+    create: () => 77,
+    state: () => 0,
+    error: () => "",
+    send: () => true,
+    poll: () => [],
+    close: (handle) => {
+      closedHandles.push(handle);
+      throw new Error("native close failed");
+    },
+  };
+
+  const { createClientTransport: createIsolated } = await import(
+    "../../client_sdk/typescript/Core/Net/ClientTransport"
+  );
+  await import("../../client_sdk/typescript/Core/Net/NativeTransport");
+
+  const transport = createIsolated({ transport: "tcp", host: "127.0.0.1", port: 7103 });
+  const pendingConnect = transport.connect();
+  const rejection = expect(pendingConnect).rejects.toThrow("tcp 连接已关闭");
+  expect(vi.getTimerCount()).toBe(1);
+
+  expect(() => transport.close()).toThrow("native close failed");
+  await rejection;
+  expect(closedHandles).toEqual([77]);
+  expect(vi.getTimerCount()).toBe(0);
+
+  // 重复 close 不得二次关闭同一句柄。 / Repeated close must not close the same handle twice.
+  expect(() => transport.close()).not.toThrow();
+  expect(closedHandles).toEqual([77]);
+});

@@ -39,7 +39,7 @@ func varint() -> int:
 			return 0
 		var current := int(data[offset])
 		offset += 1
-		if shift == 63 and ((current & 0x80) != 0 or (current & 0x7e) != 0):
+		if shift == 63 and current > 1:
 			_fail("varint overflow")
 			return 0
 		value |= (current & 0x7f) << shift

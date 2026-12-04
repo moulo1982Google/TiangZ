@@ -211,7 +211,7 @@ function emitRuntimeHelpers(lines) {
     "\twhile not reader.eof():",
     "\t\tvar tag := reader.tag()",
     "\t\tif reader.corrupted:",
-    "\t\t\treturn {}",
+    "\t\t\tbreak",
     "\t\tmatch tag.field:",
     "\t\t\t90:",
     "\t\t\t\tif tag.wire == 0:",
@@ -231,7 +231,7 @@ function emitRuntimeHelpers(lines) {
     "\t\t\t_:",
     "\t\t\t\treader.skip(tag.wire)",
     "\tif reader.corrupted:",
-    "\t\treturn {}",
+    "\t\treturn {\"rpc_id\": result.rpc_id, \"error\": 1004, \"message\": \"corrupted protobuf payload\", \"corrupted\": true}",
     "\treturn result",
     "",
   );
@@ -248,6 +248,9 @@ function emitCodec(lines, entry, messages) {
   lines.push("\treturn result", "");
   lines.push(`static func decode_${functionName}(payload: PackedByteArray) -> Dictionary:`);
   lines.push("\tvar reader := ProtoReader.new(payload)");
+  lines.push(`\tvar result := _decode_${functionName}_from(reader)`);
+  lines.push("\tif reader.corrupted:", "\t\treturn {}", "\treturn result", "");
+  lines.push(`static func _decode_${functionName}_from(reader: ProtoReader) -> Dictionary:`);
   lines.push(`\tvar result := ${dictionaryDefaults(entry.fields)}`);
   lines.push("\twhile not reader.eof():", "\t\tvar tag := reader.tag()", "\t\tif reader.corrupted:", "\t\t\treturn {}", "\t\tmatch tag.field:");
   for (const field of entry.fields) emitDecoderField(lines, field, messages);
@@ -294,7 +297,28 @@ function encodePrimitive(type, number, expression, repeated) {
 
 function emitDecoderField(lines, field, messages) {
   const condition = `tag.wire == ${wireType(field.type, messages)}`;
-  const expression = decodeExpression(field.type, messages);
+  if (messages.has(field.type)) {
+    const assignLine = field.repeated
+      ? `\t\t\t\t\tresult["${field.name}"].append(sub_value)`
+      : `\t\t\t\t\tresult["${field.name}"] = sub_value`;
+    lines.push(
+      `\t\t\t${field.number}:`,
+      `\t\t\t\tif ${condition}:`,
+      "\t\t\t\t\tvar sub_bytes := reader.bytes_value()",
+      "\t\t\t\t\tif reader.corrupted:",
+      "\t\t\t\t\t\treturn {}",
+      "\t\t\t\t\tvar sub_reader := ProtoReader.new(sub_bytes)",
+      `\t\t\t\t\tvar sub_value := _decode_${snakeCase(field.type)}_from(sub_reader)`,
+      "\t\t\t\t\tif sub_reader.corrupted:",
+      `\t\t\t\t\t\treader._fail("corrupted nested ${field.type}")`,
+      "\t\t\t\t\t\treturn {}",
+      assignLine,
+      "\t\t\t\telse:",
+      "\t\t\t\t\treader.skip(tag.wire)",
+    );
+    return;
+  }
+  const expression = decodeExpression(field.type);
   if (field.repeated) {
     lines.push(`\t\t\t${field.number}:`, `\t\t\t\tif ${condition}:`, `\t\t\t\t\tresult["${field.name}"].append(${expression})`, "\t\t\t\telse:", "\t\t\t\t\treader.skip(tag.wire)");
   } else {
@@ -302,8 +326,7 @@ function emitDecoderField(lines, field, messages) {
   }
 }
 
-function decodeExpression(type, messages) {
-  if (messages.has(type)) return `decode_${snakeCase(type)}(reader.bytes_value())`;
+function decodeExpression(type) {
   switch (type) {
     case "string": return "reader.string_value()";
     case "bytes": return "reader.bytes_value()";

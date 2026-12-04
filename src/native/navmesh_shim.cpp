@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
+#include <exception>
 #include <memory>
 #include <new>
 #include <string>

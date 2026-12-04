@@ -152,8 +152,11 @@ class NativeClientTransport implements ClientTransport {
     this.connecting = undefined;
     const cancel = this.cancelConnect;
     this.cancelConnect = undefined;
-    if (handle > 0) this.api.close(handle);
-    cancel?.(new Error(`${this.endpoint.transport} 连接已关闭`));
+    try {
+      if (handle > 0) this.api.close(handle);
+    } finally {
+      cancel?.(new Error(`${this.endpoint.transport} 连接已关闭`));
+    }
   }
 
   private stopPump(): void {

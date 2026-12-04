@@ -48,7 +48,7 @@ class ProtoReader:
 				return 0
 			var current := int(data[offset])
 			offset += 1
-			if shift == 63 and ((current & 0x80) != 0 or (current & 0x7e) != 0):
+			if shift == 63 and current > 1:
 				_fail("varint overflow")
 				return 0
 			value |= (current & 0x7f) << shift
@@ -235,7 +235,7 @@ static func decode_error(payload: PackedByteArray) -> Dictionary:
 	while not reader.eof():
 		var tag := reader.tag()
 		if reader.corrupted:
-			return {}
+			break
 		match tag.field:
 			90:
 				if tag.wire == 0:
@@ -255,6 +255,6 @@ static func decode_error(payload: PackedByteArray) -> Dictionary:
 			_:
 				reader.skip(tag.wire)
 	if reader.corrupted:
-		return {}
+		return {"rpc_id": result.rpc_id, "error": 1004, "message": "corrupted protobuf payload", "corrupted": true}
 	return result
 

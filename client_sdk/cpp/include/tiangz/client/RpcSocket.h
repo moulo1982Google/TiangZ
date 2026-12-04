@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tiangz/client/Frame.h"
 #include "tiangz/client/Protocol.h"
@@ -37,7 +38,12 @@ class RpcSocket final {
     });
   }
 
-  ~RpcSocket() { Close(); }
+  ~RpcSocket() noexcept {
+    try {
+      Close();
+    } catch (...) {
+    }
+  }
   RpcSocket(const RpcSocket&) = delete;
   RpcSocket& operator=(const RpcSocket&) = delete;
 
@@ -204,13 +210,13 @@ class RpcSocket final {
       if (handler != handlers_.end()) {
         handler->second(frame);
       } else if (errorHandler_) {
-        errorHandler_("unhandled server message msgcode=" + std::to_string(msgcode) +
-                      " rpcId=" + (rpcId.has_value() ? std::to_string(*rpcId) : "none"));
+        InvokeErrorHandlerSafely("unhandled server message msgcode=" + std::to_string(msgcode) +
+                                 " rpcId=" + (rpcId.has_value() ? std::to_string(*rpcId) : "none"));
       }
     } catch (const std::exception& error) {
-      if (errorHandler_) errorHandler_(error.what());
+      InvokeErrorHandlerSafely(error.what());
     } catch (...) {
-      if (errorHandler_) errorHandler_("unknown handler error");
+      InvokeErrorHandlerSafely("unknown handler error");
     }
   }
 
@@ -239,14 +245,17 @@ class RpcSocket final {
 
   void ExpireRequests() {
     const auto now = Clock::now();
+    std::vector<Pending> expired;
     for (auto iterator = pending_.begin(); iterator != pending_.end();) {
       if (iterator->second.deadline > now) {
         ++iterator;
         continue;
       }
-      auto pending = std::move(iterator->second);
+      expired.push_back(std::move(iterator->second));
       iterator = pending_.erase(iterator);
-      pending.reject("RPC timeout");
+    }
+    for (auto& item : expired) {
+      InvokeRejectSafely(item.reject, "RPC timeout");
     }
   }
 
@@ -255,7 +264,7 @@ class RpcSocket final {
     connected_.store(false);
     transport_->Close();
     RejectAll(reason.empty() ? "transport closed" : reason);
-    if (errorHandler_) errorHandler_(std::move(reason));
+    InvokeErrorHandlerSafely(reason);
   }
 
   void FailAndClose(const std::string& reason) {
@@ -267,13 +276,40 @@ class RpcSocket final {
       std::scoped_lock lock(queueMutex_);
       inbound_.clear();
     }
-    if (errorHandler_) errorHandler_(reason);
+    InvokeErrorHandlerSafely(reason);
   }
 
   void RejectAll(const std::string& reason) {
     auto pending = std::move(pending_);
     pending_.clear();
-    for (auto& [_, call] : pending) call.reject(reason);
+    for (auto& [_, call] : pending) {
+      InvokeRejectSafely(call.reject, reason);
+    }
+  }
+
+  void InvokeErrorHandlerSafely(const std::string& reason) noexcept {
+    if (!errorHandler_) return;
+    try {
+      errorHandler_(reason);
+    } catch (...) {
+    }
+  }
+
+  void InvokeRejectSafely(ErrorHandler& reject, const std::string& reason) noexcept {
+    if (!reject) return;
+    try {
+      reject(reason);
+    } catch (const std::exception& error) {
+      try {
+        InvokeErrorHandlerSafely(error.what());
+      } catch (...) {
+      }
+    } catch (...) {
+      try {
+        InvokeErrorHandlerSafely("unknown reject callback error");
+      } catch (...) {
+      }
+    }
   }
 
   std::unique_ptr<IClientTransport> transport_;

@@ -20,7 +20,7 @@
         "client_sdk/typescript/Core/Net/ClientError.ts": "029f1405d885eb46d841db10a2c18ae484a7390dee9437264b2af07c6c177508",
         "client_sdk/typescript/Core/Net/ClientMessageDispatcher.ts": "35af20e07a591857f36b35ff50a5cef64db74908f173d2070fbeb6edb50347ca",
         "client_sdk/typescript/Core/Net/ClientTransport.ts": "7a2923323c2d7122b9021c0a0f18aede2022f898e09c7e248b863dafbef673f1",
-        "client_sdk/typescript/Core/Net/NativeTransport.ts": "fb9517637c98f3db6fbda91fb33886c44260e966aaaffb5ebcd43ab2dfba1638",
+        "client_sdk/typescript/Core/Net/NativeTransport.ts": "9f51993682fe8fed6224349ebc86cd74c13c2124f3df68c6dd2ddf84af00dabc",
         "client_sdk/typescript/Core/Net/RpcSocket.ts": "15ea7b0470d09ed4a435ead05282d022633e4d1cfe4ce0ad185d046efc376ee0",
         "client_sdk/typescript/Core/Protocol/Binary.ts": "657614b2037718858429b3d19200c5ab17eeca6c13e8158d7b1d15c9a7fbd6e7",
         "client_sdk/typescript/Core/Protocol/Frame.ts": "2e1c245952555c1c8df1d60682b783f0f4dd9c5d6a356d47ebf3f807b9a788ae",
@@ -45,7 +45,7 @@
         "client_sdk/cpp/include/tiangz/client/Binary.h": "ac62a72b24094a272d578d55f81fa831bb85882fddb280eae2c1f66ee94d6048",
         "client_sdk/cpp/include/tiangz/client/Frame.h": "03f62486b1e6354abb82b2525addb9233575138ef34dbab2670e05f39a930733",
         "client_sdk/cpp/include/tiangz/client/Protocol.h": "4c88cf0b3f4c1f52ed5422f632ac131313f75ea18fdbc6387a17188647f20b68",
-        "client_sdk/cpp/include/tiangz/client/RpcSocket.h": "440e38358d98ec75ccfe72c915544d4bd656250a6517cd97fd2de04813704b7f",
+        "client_sdk/cpp/include/tiangz/client/RpcSocket.h": "9496339096ee3735a8f83fd283958f4f21342e3a8df9020107c4cd16a099beb9",
         "client_sdk/cpp/include/tiangz/client/Transport.h": "ac823789d8631148072661481712d3db0fd0efc62d0203ed22fe33259639d9b4",
         "codegen.config.json": "d2fd836964c11fc89753933d7e57b1ec87603c29ca9bd3cff31dc8f3d40bbc06",
         "tools/codegen_cpp_client_sdk.mjs": "56f785970b9b7144ac9aefa3b0ca7b509b675c1d531d5ae5010f0e457b9043d8",
@@ -58,16 +58,16 @@
     "godot-client-sdk": {
       "command": "npm run codegen:godot-client-sdk",
       "contentInputs": {
-        "client_sdk/godot/proto_reader.gd": "0ce518fcb8412c887005fab4bf5908f233117fa5219c0cb823fd55e5b1fe2686",
+        "client_sdk/godot/proto_reader.gd": "8fdc6cd882d59dc41d0a4f9301f022f3cc79f2fb5f560ef87d4fa6dcaa7574af",
         "codegen.config.json": "d2fd836964c11fc89753933d7e57b1ec87603c29ca9bd3cff31dc8f3d40bbc06",
         "proto/opcode.lock.json": "7c1051f6e2bc3943b7c1dbe4da229694455681b8875a346c99279e555edb733f",
         "proto/schema.lock.json": "7c1051f6e2bc3943b7c1dbe4da229694455681b8875a346c99279e555edb733f",
-        "tools/codegen_godot_client_sdk.mjs": "d414c777849a94f23ca36191d00567a73cd45bb143f2444f5e7f33a7674f0ce3",
+        "tools/codegen_godot_client_sdk.mjs": "4643d05a000e4b362730bc40cb1ee5a38b8bcd93ad13d285cc54ac8c6362a986",
         "tools/codegen_manifest.mjs": "3821d68ef1d1dda4b989134be4c4db98b41bb4be267519e1fa880606c77c07d1"
       },
       "selections": [],
       "outputs": {
-        "client_sdk/godot/generated/tiangz_proto.gd": "bc662569f8bdff258a88476141d344e44b721175ebef35bba85b0fafe74b8192"
+        "client_sdk/godot/generated/tiangz_proto.gd": "29f51a4515579f2fc2d1885d72675f2cea62bac7ec47ca6c59a827b3463db827"
       },
       "outputRoots": [
         {

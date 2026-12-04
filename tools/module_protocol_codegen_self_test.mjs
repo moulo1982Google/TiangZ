@@ -28,9 +28,25 @@ try {
   }
   assert.ok(godotSource.includes("var corrupted: bool = false"), "Godot ProtoReader missing corrupted flag");
   assert.ok(godotSource.includes("if length < 0 or length > data.size() - offset:"), "Godot ProtoReader missing negative/truncated length check");
-  assert.ok(godotSource.includes("if shift == 63 and ((current & 0x80) != 0 or (current & 0x7e) != 0):"), "Godot ProtoReader missing 10th-byte overflow check");
+  assert.ok(godotSource.includes("if shift == 63 and current > 1:"), "Godot ProtoReader missing simplified 10th-byte overflow check");
   assert.ok(godotSource.includes("out.append(int(current) & 0x01)"), "Godot negative varint encoder must mask 10th byte to 0x01");
   assert.ok(godotSource.includes("if reader.corrupted:\n\t\treturn {}"), "Godot decoders must return {} when reader is corrupted");
+  assert.ok(
+    godotSource.includes('return {"rpc_id": result.rpc_id, "error": 1004, "message": "corrupted protobuf payload", "corrupted": true}'),
+    "Godot decode_error must report SystemErrCode.DecodeFailed (1004) when payload is corrupted",
+  );
+  assert.ok(
+    godotSource.includes("static func _decode_card_envelope_from(reader: ProtoReader) -> Dictionary:"),
+    "Godot codegen must emit internal _decode_*_from helpers for nested corruption propagation",
+  );
+  assert.ok(
+    godotSource.includes('var sub_value := _decode_card_detail_from(sub_reader)\n\t\t\t\t\tif sub_reader.corrupted:\n\t\t\t\t\t\treader._fail("corrupted nested CardDetail")'),
+    "Godot codegen must propagate nested submessage corruption to parent reader",
+  );
+  assert.ok(
+    godotSource.includes('var sub_value := _decode_empty_meta_from(sub_reader)\n\t\t\t\t\tif sub_reader.corrupted:\n\t\t\t\t\t\treader._fail("corrupted nested EmptyMeta")'),
+    "Godot codegen must propagate corruption for 0-field nested submessages while preserving valid empty ones",
+  );
   const schema = JSON.parse(await readFile(path.join(moduleRoot, "proto", "schema.lock.json"), "utf8"));
   const compact = schema.entries.find(e => e.name === "CompactShop");
   if (JSON.stringify(compact?.fields.map(f=>f.name)) !== JSON.stringify(["npc_id","name","prices","note"])) throw new Error("compact message fields were silently omitted or comments parsed as fields");
@@ -262,6 +278,11 @@ func _initialize() -> void:
 \tassert(signed_decoded.delta == -42 and signed_decoded.balance == -9000000000000 and signed_decoded.raw == PackedByteArray([1, 2, 3]))
 \tvar min_signed := Cards.decode_signed_numbers(Cards.encode_signed_numbers({"delta": -2147483648, "balance": -9223372036854775807 - 1}))
 \tassert(min_signed.delta == -2147483648 and min_signed.balance == -9223372036854775807 - 1)
+\tvar envelope_bytes := Cards.encode_card_envelope({"owner_id": 7, "primary": {"card_id": 10, "title": "Ace"}, "deck": [{"card_id": 11, "title": "King"}, {"card_id": 12, "title": "Queen"}], "marker": {}})
+\tvar envelope := Cards.decode_card_envelope(envelope_bytes)
+\tassert(envelope.owner_id == 7 and envelope.primary.card_id == 10 and envelope.primary.title == "Ace")
+\tassert(envelope.deck.size() == 2 and envelope.deck[0].card_id == 11 and envelope.deck[1].title == "Queen")
+\tassert(envelope.marker == {})
 \tprint("MODULE_GODOT_STANDALONE_OK")
 \tquit()
 `);
@@ -289,7 +310,17 @@ func _initialize() -> void:
 \tvar bad_wire := PackedByteArray([0x0b])
 \tassert(Cards.decode_c2s_cards_ping(bad_wire) == {})
 \tassert(Cards.decode_rpc_id(PackedByteArray([0xd0, 0x05, 0x80])) == 0)
-\tassert(Cards.decode_error(PackedByteArray([0xd0, 0x05, 0x01, 0xe2, 0x05, 0x05, 0x61])) == {})
+\tvar err_meta := Cards.decode_error(PackedByteArray([0xd0, 0x05, 0x01, 0xe2, 0x05, 0x05, 0x61]))
+\tassert(err_meta.get("rpc_id", 0) == 1 and err_meta.get("error", 0) == 1004 and err_meta.get("corrupted", false) == true)
+\t# 单个与重复嵌套子消息损坏必须使父消息整体返回 {}，而合法的 0 字段空子消息仍正常解码。
+\tvar bad_single_nested := PackedByteArray([0x08, 0x07, 0x12, 0x04, 0x12, 0x0a, 0x61, 0x62])
+\tassert(Cards.decode_card_envelope(bad_single_nested) == {})
+\tvar bad_repeated_nested := PackedByteArray([0x08, 0x07, 0x1a, 0x02, 0x08, 0x01, 0x1a, 0x04, 0x12, 0x0a, 0x61, 0x62])
+\tassert(Cards.decode_card_envelope(bad_repeated_nested) == {})
+\tvar bad_empty_nested := PackedByteArray([0x08, 0x07, 0x22, 0x01, 0x0b])
+\tassert(Cards.decode_card_envelope(bad_empty_nested) == {})
+\tvar valid_empty_nested := Cards.decode_card_envelope(PackedByteArray([0x08, 0x07, 0x22, 0x00]))
+\tassert(valid_empty_nested.get("owner_id", 0) == 7 and valid_empty_nested.get("marker", null) == {})
 \tprint("MODULE_GODOT_CORRUPTED_OK")
 \tquit()
 `);
@@ -345,7 +376,7 @@ async function writeFixture() {
   await writeFile(path.join(moduleRoot, "src", "model", "index.ts"), "export {};\n", "utf8");
   await writeFile(path.join(moduleRoot, "src", "hotfix", "index.ts"), "export {};\n", "utf8");
   await writeFile(protoFile, `syntax = "proto3";\n\npackage cards;\n\n//ResponseType S2C_CardsPing\n// @ets.msg protocol=Cards method=Ping\nmessage C2S_CardsPing // IRequest\n{\n  string text = 1;\n}\n\nmessage S2C_CardsPing // IResponse\n{\n  string greeting = 1;\n}\n`, "utf8");
-  await writeFile(protoFile, (await readFile(protoFile,"utf8")) + '\nmessage CompactShop { uint32 npc_id = 1; string name = 2; /* uint32 ghost = 99; */ repeated uint32 prices = 3;\n // string fake = 98;\n string note = 4 [deprecated = true]; }\n\nmessage SignedNumbers {\n  int32 delta = 1;\n  int64 balance = 2;\n  bytes raw = 3;\n}\n');
+  await writeFile(protoFile, (await readFile(protoFile,"utf8")) + '\nmessage CompactShop { uint32 npc_id = 1; string name = 2; /* uint32 ghost = 99; */ repeated uint32 prices = 3;\n // string fake = 98;\n string note = 4 [deprecated = true]; }\n\nmessage SignedNumbers {\n  int32 delta = 1;\n  int64 balance = 2;\n  bytes raw = 3;\n}\n\nmessage EmptyMeta {\n}\n\nmessage CardDetail {\n  uint32 card_id = 1;\n  string title = 2;\n}\n\nmessage CardEnvelope {\n  uint32 owner_id = 1;\n  CardDetail primary = 2;\n  repeated CardDetail deck = 3;\n  EmptyMeta marker = 4;\n}\n');
   await writeFile(path.join(moduleRoot, "tiangz.module.json"), `${JSON.stringify({
     formatVersion: 1,
     id: "org.example.cards",
