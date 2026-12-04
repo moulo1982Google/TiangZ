@@ -2057,7 +2057,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_waiter_drop_recovers_from_poisoned_lock_and_preserves_submitted_permit() {
+    async fn r_p1_1_response_waiter_drop_recovers_from_poisoned_lock_and_preserves_submitted_permit()
+     {
         let pending = HttpPendingRequests::default();
         let permits = Arc::new(Semaphore::new(2));
 

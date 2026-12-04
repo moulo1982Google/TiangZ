@@ -180,7 +180,12 @@ mod tests {
     }
 
     #[test]
-    fn data_reservation_shrink_preserves_budget_without_panicking_on_oversized_payload() {
+    fn r_p1_4_data_reservation_shrink_preserves_budget_and_max_scene_frame_len_matches_transport() {
+        assert_eq!(
+            crate::host::MAX_SCENE_FRAME_LEN,
+            crate::transport::MAX_SCENE_FRAME_LEN
+        );
+        assert_eq!(crate::host::MAX_SCENE_FRAME_LEN, 1024 * 1024);
         let admission = EventAdmission::with_capacity(1024);
         let mut reservation = admission.try_reserve(256).unwrap();
         let initial = (256 + EVENT_OVERHEAD) as u64;

@@ -91,6 +91,8 @@
     "module:new-component": "node tools/create_module_component.mjs",
     "test:module-component": "node tools/module_component_scaffold_self_test.mjs",
     "test:browser-transport": "node tools/browser_transport_self_test.mjs",
+    "test:client-sdk-native": "node tools/client_sdk_native_self_test.mjs",
+    "test:audit-regressions": "node tools/audit_regressions_self_test.mjs",
     "test:source-change-guard": "node tools/source_change_guard_self_test.mjs",
     "test:build-result": "node tools/build_result_self_test.mjs",
     "test:module-inspector": "node tools/module_inspector_self_test.mjs",

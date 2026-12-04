@@ -605,8 +605,8 @@ describe("T-P1-3 TransferStagingRegistry, SingletonRegistry, and AddComponent ro
   });
 });
 
-describe("T-P1-6 sync hook Promise rejection containment", () => {
-  test("illegal rejecting Promises returned by sync hooks never leak unhandledRejection and are logged", async () => {
+describe("T-P1-6 / F-09 sync hook and async rollback Promise rejection containment", () => {
+  test("T-P1-6 / F-09: illegal rejecting Promises returned by sync hooks and Rollback never leak unhandledRejection and retain failed records", async () => {
     const capture = captureHostLogs();
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);

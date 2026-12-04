@@ -65,7 +65,7 @@ afterEach(() => {
   delete globalWithNative.__tiangzNativeSocket;
 });
 
-test("RpcSocket cleans up pending entry and timeout immediately on synchronous send throw", async () => {
+test("T-P0-4: RpcSocket cleans up pending entry and timeout immediately on synchronous send throw", async () => {
   vi.useFakeTimers();
   let listener: ClientTransportListener | undefined;
   let sendError: Error | undefined = new Error("send queue full");
@@ -133,7 +133,7 @@ test("RpcSocket cleans up pending entry and timeout immediately on synchronous s
   }
 });
 
-test("RpcSocket settles once when send synchronously closes transport before throwing", async () => {
+test("T-P0-4: RpcSocket settles once when send synchronously closes transport before throwing", async () => {
   vi.useFakeTimers();
   let listener: ClientTransportListener | undefined;
 
@@ -168,7 +168,7 @@ test("RpcSocket settles once when send synchronously closes transport before thr
   }
 });
 
-test("NativeTransport stops pump interval, closes handle, and surfaces onClose once on poll throw", async () => {
+test("T-P1-8: NativeTransport stops pump interval, closes handle, and surfaces onClose once on poll throw", async () => {
   vi.useFakeTimers();
   vi.resetModules();
 
@@ -227,7 +227,7 @@ test("NativeTransport stops pump interval, closes handle, and surfaces onClose o
   expect(closeErrors).toHaveLength(1);
 });
 
-test("NativeTransport cleans up on synchronous first-pump throw and absorbs secondary close failure", async () => {
+test("T-P1-8: NativeTransport cleans up on synchronous first-pump throw and absorbs secondary close failure", async () => {
   vi.useFakeTimers();
   vi.resetModules();
 
@@ -277,7 +277,7 @@ test("NativeTransport cleans up on synchronous first-pump throw and absorbs seco
   expect(closedHandles).toEqual([1, 2]);
 });
 
-test("NativeTransport poll throw surfaces ClientConnectionClosedError through RpcSocket once", async () => {
+test("T-P1-8: NativeTransport poll throw surfaces ClientConnectionClosedError through RpcSocket once", async () => {
   vi.useFakeTimers();
   vi.resetModules();
 
@@ -329,7 +329,7 @@ test("NativeTransport poll throw surfaces ClientConnectionClosedError through Rp
   expect(pollCalls).toBe(2);
 });
 
-test("NativeTransport close still rejects pending connect when api.close throws and closes handle once", async () => {
+test("F-10: NativeTransport close still rejects pending connect when api.close throws and closes handle once", async () => {
   vi.useFakeTimers();
   vi.resetModules();
 

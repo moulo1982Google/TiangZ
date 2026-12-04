@@ -229,7 +229,8 @@ fn kcp_session_move_across_threads_callback_and_drop_preserve_exact_budget() {
 }
 
 #[test]
-fn cache_reservation_shrink_to_rejects_unexpected_growth_without_panicking_and_preserves_budget() {
+fn r_p1_3_cache_reservation_shrink_to_rejects_unexpected_growth_without_panicking_and_preserves_budget()
+ {
     let session = BufferBudget::new(1024);
     let process = BufferBudget::new(1024);
     let mut reservation = CacheReservation::new(&session, &process, 256).unwrap();

@@ -1845,4 +1845,26 @@ mod tests {
             "tiangz_dbproxy_endpoint_failovers_total{process=\"map-1\",from_endpoint=\"127.0.0.1:7800\",to_endpoint=\"127.0.0.1:7801\"} 1"
         ));
     }
+
+    #[test]
+    fn r_p1_2_health_metrics_and_readiness_recover_from_poisoned_locks() {
+        let state = ProcessHealthState::starting(Duration::from_secs(30));
+        state.mark_runtime_ready();
+        state.mark_endpoints_ready();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.observability_snapshot.lock().unwrap();
+            panic!("poison observability_snapshot");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.runtime_heartbeat_at.lock().unwrap();
+            panic!("poison runtime_heartbeat_at");
+        }));
+
+        assert!(state.observability_snapshot.lock().is_err());
+        assert!(state.runtime_heartbeat_at.lock().is_err());
+
+        let metrics = format_prometheus_metrics("gate-1", &state);
+        assert!(metrics.contains("tiangz_process_ready{process=\"gate-1\"} 1"));
+    }
 }

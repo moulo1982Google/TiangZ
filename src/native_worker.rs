@@ -666,7 +666,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn double_panic_in_payload_drop_settles_stats_drains_queued_jobs_and_completes_drain() {
+    async fn r_p1_2_double_panic_in_payload_drop_settles_stats_drains_queued_jobs_and_completes_drain()
+     {
         struct PanicOnDrop;
 
         impl Drop for PanicOnDrop {
@@ -742,5 +743,43 @@ mod tests {
         assert_eq!(stats.completed, 1);
         assert_eq!(stats.failed, 3);
         assert!(worker.submit("after".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn f_12_job_guard_drop_settles_ok_err_and_panic_through_single_drop_path() {
+        fn mixed_compute(input: String) -> Result<String, String> {
+            match input.as_str() {
+                "ok" => Ok("done".to_string()),
+                "err" => Err("business_err".to_string()),
+                _ => panic!("boom_in_worker"),
+            }
+        }
+
+        let worker = Worker::new(WorkerSpec {
+            name: "f12-single-drop",
+            capacity: 4,
+            max_input_bytes: 32,
+            max_output_bytes: 32,
+            compute: mixed_compute,
+        })
+        .unwrap();
+
+        let ok_res = worker.submit("ok".into()).unwrap().await.unwrap();
+        assert_eq!(ok_res.as_deref(), Ok("done"));
+
+        let err_res = worker.submit("err".into()).unwrap().await.unwrap();
+        assert_eq!(err_res, Err("business_err".to_string()));
+
+        let panic_res = worker.submit("panic".into()).unwrap().await.unwrap();
+        assert!(panic_res.unwrap_err().contains("panicked"));
+
+        worker.drain().await;
+        let stats = lock_unpoisoned(&worker.shared.stats).clone();
+        assert_eq!(stats.pending, 0);
+        assert!(!stats.running);
+        assert!(!stats.accepting);
+        assert_eq!(stats.completed, 3);
+        assert_eq!(stats.failed, 2);
+        assert_eq!(stats.rejected, 0);
     }
 }

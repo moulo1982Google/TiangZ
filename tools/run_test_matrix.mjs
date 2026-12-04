@@ -49,6 +49,7 @@ const profiles = Object.freeze({
       "test:module-component",
       "test:module-native-scaffold",
       "test:browser-transport",
+      "test:client-sdk-native",
       "test:source-change-guard",
       "test:build-result",
       "test:ai-assistants",
@@ -67,6 +68,12 @@ const profiles = Object.freeze({
     cargoStep("cargo fmt", ["fmt", "--all", "--", "--check"]),
     cargoStep("cargo clippy", ["clippy", "--all-targets", ...featureArguments, "--", "-D", "warnings"]),
     cargoStep("cargo test", ["test", "--all-targets", ...featureArguments]),
+    ...(cargoFeatures.includes("kcp")
+      ? []
+      : [
+          cargoStep("cargo clippy kcp", ["clippy", "--all-targets", "--features", "kcp", "--", "-D", "warnings"]),
+          cargoStep("cargo test kcp", ["test", "--lib", "--test", "audit_regressions_lib", "--features", "kcp"]),
+        ]),
   ],
   full: [
     cargoStep("build runtime", ["build", "--bin", "TiangZ", ...featureArguments]),
@@ -238,7 +245,7 @@ function npmStep(name) {
 
 function commandStep(name, command, args, reportCommand = [command, ...args].join(" ")) {
   const minutes = name === "verify:quick" ? 90 : name === "check" || name === "build runtime"
-    || name === "cargo clippy" || name === "cargo test" || name.startsWith("test:module-native") ? 30 : 5;
+    || name.startsWith("cargo clippy") || name.startsWith("cargo test") || name.startsWith("test:module-native") ? 30 : 5;
   return Object.freeze({ name, command, args: Object.freeze(args), reportCommand, timeoutMs: Math.round(minutes * 60_000 * timeoutScale) });
 }
 

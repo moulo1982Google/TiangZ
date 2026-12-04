@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_registration_drop_recovers_from_poisoned_writers_lock() {
+    fn r_p1_1_connection_registration_drop_recovers_from_poisoned_writers_lock() {
         let writers = ConnectionWriters::default();
         let (tx, _rx) = mpsc::channel(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

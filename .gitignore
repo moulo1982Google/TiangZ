@@ -18,6 +18,8 @@
 /tools/observability/production/alertmanager/secrets/
 /client_sdk/csharp/bin/
 /client_sdk/csharp/obj/
+/tools/csharp_sdk_regression_tests/bin/
+/tools/csharp_sdk_regression_tests/obj/
 *.VC.db
 *.VC.opendb
 /perf/results/logs/

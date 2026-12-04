@@ -20,7 +20,7 @@ fn operation(id: u32, kind: u8, ms: u32, frame: Bytes) -> HostSceneOperation {
 }
 
 #[test]
-fn submission_clock_rejects_invalid_and_future_samples_without_renewing_past_time() {
+fn r_p1_5_submission_clock_rejects_invalid_and_future_samples_without_renewing_past_time() {
     let sampled = scene_operations::now_ms();
     let original = scene_operations::submitted_at(sampled).unwrap();
     std::thread::sleep(Duration::from_millis(10));

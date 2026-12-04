@@ -203,7 +203,7 @@ afterEach(() => {
 });
 
 describe("T-P0-2 EntryScene runtime isolation", () => {
-  test("client one-way actor-location frame in (1 MiB - 22B .. 1 MiB] fails cleanly without crashing ordered drain", async () => {
+  test("F-15 / T-P0-2: client one-way actor-location frame in (1 MiB - 22B .. 1 MiB] fails cleanly without crashing ordered drain", async () => {
     const capture = captureHostLogs();
     const gateConfig: SceneConfig = {
       name: "gate-iso",
@@ -671,7 +671,7 @@ describe("T-P0-1 ProtocolRegistry full error logging and Logger serialization", 
     }
   });
 
-  test("Logger serializes Error code, nested cause, AggregateError capped at 16, cycles, and depth limit of 4", () => {
+  test("T-P0-1 / F-07: Logger serializes Error code, nested cause, AggregateError, circular plain objects, shared DAGs, and depth limit of 4", () => {
     const capture = captureHostLogs();
     try {
       const logger = new Logger("test:logger", { category: "framework" });
