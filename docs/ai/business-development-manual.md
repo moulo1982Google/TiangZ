@@ -5,22 +5,22 @@
 面向后续引擎维护、模块开发与审阅的高复用规则（同步自[AI 项目上下文](project-context.md#2026-12-04v0712-运行时异常隔离ffi-边界与静态门禁加固)）：
 
 1. **有序 Mailbox 单帧隔离与 1 MiB 信封边界**：
-   - 现象与原因：客户端发送 `(1 MiB - 14B .. 1 MiB]` 单向 `actor-location` 帧时，外层帧仍在 `1 MiB` 内，但在 `EntryScene.dispatchActorLocationFrame` 追加 14 字节 `ActorLocation` 信封后会超过 `HostSceneTransport` 的 `MAX_SCENE_FRAME_LEN (1 MiB)` 并同步抛错；若 `drainOrdered` 将已过准入的同步异常继续向上抛出，会直接中止整条 V8 运行线程。
-   - 正确做法：转发路径统一捕获并区分 `SystemErrCode.SceneOverloaded (1011)`（必须继续抛出以触发来源连接关闭/过载准入）与普通同步错误（记录 `reportSystemError` 并返回 `undefined`）；`drainOrdered` 在 `started === true` 时释放准入、计入帧预算、记录 `ordered handler failed` 后继续排空，转移回放 `finishActorTransfer` 同样逐帧隔离；`BroadcastHub` 必须用两参 `.then(onOk, onErr)` 防止后继同步启动错误重入前一条失败回调。
-   - 禁止的绕过：不得放宽 `MAX_SCENE_FRAME_LEN`、不得吞掉 `1011` 过载断链、不得在 `TransferStagingRegistry.SweepExpired` 回滚失败时静默删除记录或允许迟到 `Commit`/`Prepare` 复用。
+   - 现象与原因：客户端发送 `(1 MiB - 22B .. 1 MiB]` 单向 `actor-location` 帧时，外层帧仍在 `1 MiB` 内，但在 `EntryScene.dispatchActorLocationFrame` 追加 22 字节 `ActorLocation` 信封头（`msgcode 2 + instanceId 8 + rpcId 4 + fenceToken 8`；Rust `14` 字节仅为路由前缀）后会超过 `HostSceneTransport` 的 `MAX_SCENE_FRAME_LEN (1 MiB)` 并同步抛错；若 `drainOrdered` 将已过准入的同步异常继续向上抛出，会直接中止整条 V8 运行线程。
+   - 正确做法：转发路径统一捕获并区分 `SystemErrCode.SceneOverloaded (1011)`（必须继续抛出以触发来源连接关闭/过载准入）与普通同步错误（记录 `reportSystemError` 并返回 `undefined`）；`drainOrdered` 在 `started === true` 时释放准入、计入帧预算、记录 `ordered handler failed` 后继续排空，转移回放 `finishActorTransfer` 同样逐帧隔离；`BroadcastHub` 须显式传递布尔成功标志（防无参 `Promise.reject()` 误判成功）、用两参 `.then(onOk, onErr)` 防重入，并在多子批后批同步抛错时等待在途 `Promise.allSettled` 结束后再释放 `inFlight` 以保序；`EntityTransfer` 须对 `Rollback` 返回值同样强制同步检查。
+   - 禁止的绕过：不得放宽 `MAX_SCENE_FRAME_LEN`、不得吞掉 `1011` 过载断链、不得在 `TransferStagingRegistry.SweepExpired`/`Abort` 回滚失败或违规返回 Promise 时静默删除记录或允许迟到 `Commit`/`Prepare` 复用。
 2. **结构化 `Error` 日志与内外 `connectionId` 边界**：
-   - 正确做法：`ProtocolRegistry` 只通过私有辅助方法透传 `error?: unknown` 写结构化错误日志（不改动任何 public/protected 签名以免破坏 `public-api.lock.json`），保持 `Outer`/`Inner` 线上 `response.message` 原样；`Logger` 对 `Error` 必须做 `WeakSet` 环保护、最大 4 层递归、`code`/`cause` 与有界 `AggregateError.errors`（上限 16）序列化。
+   - 正确做法：`ProtocolRegistry` 只通过私有辅助方法透传 `error?: unknown` 写结构化错误日志（不改动任何 public/protected 签名以免破坏 `public-api.lock.json`），保持 `Outer`/`Inner` 线上 `response.message` 原样；`Logger` 使用祖先栈 `Set<object>` 同时遍历 `Error`、数组与普通对象（入栈 `add`、`finally` 退栈 `delete`，确保非环共享 DAG 错误正常输出且循环普通对象 `cause` 不触发 `serializationError` 抹掉 `scene`/`traceId`），维持 `Error` 链最大 4 层、普通对象 12 层与 `AggregateError.errors` 上限 16 项。
    - 禁止的绕过：不得用删减线上错误文本或混用外部 `Outer` 与跨进程 `Inner` `connectionId` 来掩盖排查信息。
 3. **Rust/C++ FFI、锁中毒与 Worker 退栈**：
-   - C++ `extern "C"` 入口必须使用 `noexcept` 无堆分配错误写入（`std::string_view`）并统一 `try/catch`，禁止 C++ 异常跨越 FFI；高频寻路（`tz_navmesh_find_path`）使用栈缓冲 `corridor[256]` 与空 `straightPathFlags` 避免每调用堆分配；`build.rs` 须将第一方 shim 与第三方库分靶编译，保持第一方 shim 零告警。
-   - 传给 C 回调的 Rust 堆对象（如 `KcpSession.output`）须用 `Box::into_raw` + `NonNull` 脱离 `Box` 的 `noalias` 独占约束，释放顺序固定为先销毁 C 句柄（`ikcp_release`）再 `Box::from_raw`，且任何可能重入回调的 C 调用期间不得持有存活的 Rust 引用。
+   - C++ `extern "C"` 入口必须显式包含 `<exception>`/`<string_view>`、使用 `noexcept` 无堆分配错误写入并统一 `try/catch`，禁止 C++ 异常跨越 FFI；高频寻路（`tz_navmesh_find_path`）使用栈缓冲 `corridor[256]` 与空 `straightPathFlags` 避免每调用堆分配；`build.rs` 须将第一方 shim 与第三方库分靶编译，保持第一方 shim 零告警。
+   - 传给 C 回调的 Rust 堆对象（如 `KcpSession.output`）须用 `Box::into_raw` + `NonNull` 脱离 `Box` 的 `noalias` 独占约束，释放顺序固定为先销毁 C 句柄（`ikcp_release`）再 `Box::from_raw`，且任何可能重入回调的 C 调用期间不得持有存活的 Rust 引用；`tiangz_transport::kcp_wire::read_u32`/`read_u64` 返回 `Option` 以防切片越界 panic（外部启用 KCP 的 Rust 消费方须同步适配）。
    - `Drop` 路径上的 `Mutex` 锁一律用 `unwrap_or_else(|e| e.into_inner())` 防止中毒引发二次 panic 中止进程；`ResponseWaiter::drop` 严禁破坏 `submitted == true` 保留 `_permit` 仅 detach、`submitted == false` 移除条目释放许可的状态机。
-   - 独立计算线程（`src/native_worker.rs`）必须同时配单任务与线程退出 RAII 守卫，保证二次 panic 退栈时也能清零 `running`/`pending`、排空剩余队列并唤醒 `host_wake` 与 `changed`，避免热更/停机 `drain()` 死等。
-4. **静态门禁与客户端解码约束**：
+   - 独立计算线程（`src/native_worker.rs`）必须同时配单点 `Drop` 结算的 `JobGuard` 与线程退出 `WorkerExitGuard`，保证二次 panic 退栈时也能清零 `running`/`pending`、排空剩余队列并唤醒 `host_wake` 与 `changed`，避免热更/停机 `drain()` 死等。
+4. **静态门禁与四端客户端 SDK 约束**：
    - Rust 代码受 `Cargo.toml` 的 `[lints.rust]`（`unsafe_code = "deny"`、`unsafe_op_in_unsafe_fn = "deny"`）与 `[lints.clippy]`（`undocumented_unsafe_blocks = "deny"`、`missing_safety_doc = "deny"`）约束；禁止 crate 级放宽，只能在真实 FFI/OS 边界项局部标注 `#[allow(unsafe_code)]` 并写双语 `// SAFETY:`（修改或新增跨平台条件编译文件时须手工复核 Linux `#[cfg(unix)]`/`#[cfg(target_os = "linux")]` 分支）。
    - 根 `tsconfig.json` 已开启 `isolatedModules`、`noImplicitOverride`、`noFallthroughCasesInSwitch`、`noImplicitReturns`；有意不开启 `verbatimModuleSyntax`，避免改写 `.d.ts` 导入语法触发 `public-api.lock.json` 漂移或破坏下游游戏模块。
-   - Hotfix 行为类（`@hotfixFor`、`@rpcHandler`、`@entityExtensionHandler` 等）严禁声明任何 ES `#private` 成员（含方法与 getter/setter），因为热更仅复制 `prototype` 描述符，私有品牌槽在目标 Model 实例上运行期必报错；由 `npm run verify:hotfix-boundary` 强制拦截。
-   - Godot `ProtoReader` 与生成解码器须区分合法 10 字节负数 `int32`/`int64` varint（第 10 字节 `0x01`）与非法负长度/截断帧；损坏帧统一标记 `corrupted` 并返回 `{}`（`decode_rpc_id` 返回 `0`），禁止返回半截字典或让负长度回退游标死循环。TS/C++/C# 客户端发送/解码异常须在单次结算内清理 `pending` 与定时器。
+   - Hotfix 行为类（`@hotfixFor`、`@rpcHandler`、`@entityExtensionHandler` 等）严禁声明任何 ES `#private` 成员（含方法与 getter/setter），因为热更仅复制 `prototype` 描述符，私有品牌槽在目标 Model 实例上运行期必报错；由共享规则入口 `tools/hotfix_class_rules.mjs` 联动 `npm run verify:hotfix-boundary` 与外置模块 `tools/module_typecheck.mjs`（`npm run build`/`build:hotfix`/`modules:typecheck`）统一拦截。
+   - Godot `ProtoReader` 与生成解码器须区分合法 10 字节负数 `int32`/`int64` varint（第 10 字节 `0x01`）与非法负长度/截断帧；子消息通过 `_decode_*_from` 向父级传导 `corrupted` 使普通 `decode_*` 整条返回 `{}`，而 `decode_error` 在载荷损坏时必须返回非零 `error: 1004`（`SystemErrCode.DecodeFailed`）防止客户端 `meta.get("error", 0)` 误走成功分支。TS `NativeTransport.close` 须用 `try/finally` 保底取消握手；C++ `ExpireRequests`/`RejectAll`/`~RpcSocket() noexcept` 须先快照移出再逐条隔离回调异常；C# `RpcSocket` 的 `sendLock` 等待须受 RPC 超时令牌约束、获锁后复核请求仍在 `pending`、防止 `ConnectAsync`/`Close` 竞态，且禁止在 `rpcId` 解码失败时按响应码盲猜拒绝其他在途请求。
    - 复测命令：`npm run typecheck`、`npm run test:unit:typecheck`、`node tools/verify_core_api.mjs --strict-lock`、`npm run verify:hotfix-boundary`、`npm run verify:comments`、`cargo fmt --all -- --check`、`node tools/run_cargo.mjs clippy --all-targets --features kcp -- -D warnings`、`node tools/run_cargo.mjs test --all-targets --features kcp`、`npm run test:ai-assistants` 与 `npm run verify`（验证前须先重建 `target/debug/TiangZ`）。
 
 ## 2026-10-13：模块检查与开发判断接入
