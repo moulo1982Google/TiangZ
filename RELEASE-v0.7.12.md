@@ -33,4 +33,4 @@ Luban 4.10.2 自带的 Scriban 7 把单个模板的渲染结果限制为 `Templa
 ## 验证
 
 - 本地（Windows，发布分支 `release/v0.7.12`，基于 `v0.7.11` 的合并提交 `5b218aee`）：`verify:quick` 中不依赖 Rust 构建的全部 npm 与 node 步骤逐项串行通过（含 `test:game-modules`、`verify:codegen`、`verify:version`（发布锁 `TIANGZ_LOCK_VERSIONS=1`）、`test:ai-assistants`），插件登记核对（`build_luban_plugin.mjs --check`）通过。`--rebuild-check` 报“不同”，原因是 .NET SDK 把当前提交号写进程序集的 InformationalVersion（已知限制，已写入 `tools/third_party/luban/README.md`）；把 `SourceRevisionId` 固定为入库 DLL 里记录的提交号 `f0bb48c55098bf1a1e23017cefce9c136a68672e` 重建后，与入库 DLL 逐字节相同（SHA-256 `c0b637ab…8cf`，SDK 8.0.428），说明入库 DLL 就是当前插件源码的构建结果。
-- 本次未执行：cargo fmt/clippy/test 与 `check` 的宿主构建阶段（未改 Rust 源码，只有 `Cargo.toml` 与 `Cargo.lock` 里的版本号）、GitHub CI、`npm run audit:dependencies`（依赖与 0.7.11 相同）、长稳与性能测量。本版为本地发布，尚未推送，没有 GitHub Release。
+- 本次未执行：cargo fmt/clippy/test 与 `check` 的宿主构建阶段（未改 Rust 源码，只有 `Cargo.toml` 与 `Cargo.lock` 里的版本号）、`npm run audit:dependencies`（依赖与 0.7.11 相同，发布时由套件文档工具另行审计，漏洞数 0）、长稳与性能测量。以上为发布前的本地验证记录；2026-12-04 已推送 main 与标签 `v0.7.12`，标签上的 `verify`（Windows、Linux）、`starter`、`security` 与 main 上的 `coverage` 等 GitHub CI 均 success，并已发布 GitHub Release（Latest）。
