@@ -665,6 +665,7 @@ const CHILD_TEST: &str = "crash_diagnostics::tests::crash_child_entry";
 /// Child entry: the parent re-executes this test with environment variables, installs the real
 /// hooks and crashes on purpose.
 #[test]
+#[allow(unsafe_code)]
 fn crash_child_entry() {
     let (Ok(mode), Ok(directory)) = (std::env::var(CHILD_MODE_ENV), std::env::var(CHILD_DIR_ENV))
     else {
@@ -700,6 +701,7 @@ fn crash_child_entry() {
         }
         "access-violation" => {
             let _runtime = v8_handlers::self_test_runtime(None);
+            // SAFETY: 不安全且有意为之：子进程测试需要真实的硬件访问违规。 / Deliberately unsound: child test needs a real hardware access violation.
             unsafe { std::ptr::write_volatile(std::ptr::without_provenance_mut::<u8>(0x10), 1) };
         }
         "oom" => v8_handlers::self_test_out_of_memory(),
@@ -802,10 +804,12 @@ fn run_child(mode: &str) -> (tempfile::TempDir, ChildOutcome) {
 ///
 /// Suppresses the Windows error-reporting dialog so crashing children never block on UI; children inherit the error mode.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn suppress_windows_error_ui() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
     };
+    // SAFETY: 仅设置本进程错误模式掩码以禁用弹窗，供子进程继承。 / Sets only the process error-mode mask to suppress dialogs for child processes.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
 }
 
@@ -942,6 +946,7 @@ fn deferred_runtime_panic_survives_other_thread_panics_in_the_shutdown_window() 
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 #[deno_core::op2(fast)]
 fn op_crash_test_invalid_write() {
     // SAFETY: 不安全且有意为之：在 JS 调用的 op 里制造真实访问违规。 / Deliberately unsound: a real access violation inside an op called from JS.

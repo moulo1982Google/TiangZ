@@ -79,6 +79,7 @@ fn store_heap_statistics(statistics: &v8::HeapStatistics) {
 /// Nothing is registered when crash diagnostics are disabled, so V8 keeps its default behavior.
 /// The near-heap-limit callback reports once and returns the current limit without raising it;
 /// after the OOM callback returns, V8 terminates the process as before.
+#[allow(unsafe_code)]
 pub(crate) fn register_isolate(isolate: &mut v8::Isolate) {
     if state().is_none() {
         return;
@@ -115,6 +116,7 @@ fn write_heap_snapshot(out: &mut dyn Write) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(unsafe_code)]
 fn c_text(value: *const c_char) -> String {
     if value.is_null() {
         return "none".to_string();
@@ -125,6 +127,7 @@ fn c_text(value: *const c_char) -> String {
         .into_owned()
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn v8_oom_error(location: *const c_char, details: &v8::OomDetails) {
     let (location_ptr, detail_ptr) = (location, details.detail);
     let oom_type = if details.is_heap_oom {
@@ -150,6 +153,7 @@ unsafe extern "C" fn v8_oom_error(location: *const c_char, details: &v8::OomDeta
     }));
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn v8_near_heap_limit(
     data: *mut c_void,
     current_heap_limit: usize,

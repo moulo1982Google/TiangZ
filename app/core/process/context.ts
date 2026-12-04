@@ -295,6 +295,7 @@ export class SceneCallContext {
             );
           }
           finish();
+          return undefined;
         },
       );
     } catch (error) {

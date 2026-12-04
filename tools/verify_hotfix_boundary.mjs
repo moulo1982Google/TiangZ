@@ -17,6 +17,7 @@ const moduleCatalog = await loadGameModuleCatalog({
 });
 const hotfixRoot = path.join(root, "app", "hotfix");
 const decoratorFixture = path.join(root, "tools", "fixtures", "hotfix-decorator-alias.fixture.ts");
+const privateIdentifierFixture = path.join(root, "tools", "fixtures", "hotfix-private-identifier.fixture.ts");
 const modelRoots = [
   path.join(root, "app", "core"),
   path.join(root, "app", "model"),
@@ -36,12 +37,13 @@ for (const module of moduleCatalog.modules) {
 }
 const hotfixFiles = await collect(hotfixRoot);
 const program = ts.createProgram(
-  [...new Set([...parsed.fileNames, decoratorFixture, ...moduleFiles, ...hotfixFiles])],
+  [...new Set([...parsed.fileNames, decoratorFixture, privateIdentifierFixture, ...moduleFiles, ...hotfixFiles])],
   parsed.options,
 );
 const checker = program.getTypeChecker();
 
 verifyDecoratorAliasFixture(program, checker);
+verifyPrivateIdentifierFixture(program, checker);
 
 for (const file of hotfixFiles) {
   const tree = program.getSourceFile(file);
@@ -105,8 +107,41 @@ function reportDependencies(diagnostics) {
   }
 }
 
+function collectHotfixClassDiagnostics(tree, typeChecker) {
+  const diagnostics = [...hotfixClassDiagnostics(tree, typeChecker)];
+  const reportedLocations = new Set(
+    diagnostics.map((item) => `${item.line}:${item.column}`),
+  );
+  const visit = (node) => {
+    if (ts.isClassDeclaration(node)) {
+      const kind = restrictedDecoratorKind(node, typeChecker);
+      if (kind) {
+        for (const member of node.members) {
+          if (!member.name || !ts.isPrivateIdentifier(member.name)) continue;
+          const position = tree.getLineAndCharacterOfPosition(member.getStart(tree));
+          const line = position.line + 1;
+          const column = position.character + 1;
+          if (reportedLocations.has(`${line}:${column}`)) continue;
+          reportedLocations.add(`${line}:${column}`);
+          diagnostics.push({
+            code: "tiangz.hotfix.private-identifier",
+            severity: "error",
+            file: tree.fileName,
+            line,
+            column,
+            message: `${kind}类不能声明 ES 私有成员 ${member.name.text}；Hotfix 仅复制 prototype 描述符，私有品牌槽在目标 Model 实例上无法通过 V8 品牌校验。 / Behavior classes must not declare ES private member ${member.name.text}; Hotfix copies prototype descriptors without private brand slots.`,
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  return diagnostics;
+}
+
 function inspectHotfixClasses(file, tree, typeChecker) {
-  for (const item of hotfixClassDiagnostics(tree, typeChecker)) {
+  for (const item of collectHotfixClassDiagnostics(tree, typeChecker)) {
     const text = `${relative(file)}:${item.line}:${item.column}: [${item.code}] ${item.message}`;
     if (item.severity === "error") errors.push(text);
     else console.warn(`warning ${text}`);
@@ -130,9 +165,28 @@ function verifyDecoratorAliasFixture(typeProgram, typeChecker) {
     }
   }
   if (recognized.get("UnrelatedDecoratorClass") !== undefined) throw new Error("Hotfix decorator self-test failed: unrelated same-name decorator must not be treated as Core");
-  const diagnostics = hotfixClassDiagnostics(source, typeChecker);
+  const diagnostics = collectHotfixClassDiagnostics(source, typeChecker);
   if (diagnostics.length !== 7 || diagnostics.some(item => item.code !== "tiangz.hotfix.instance-state" || item.severity !== "error")) {
     throw new Error(`Hotfix member fixture failed: ${JSON.stringify(diagnostics)}`);
+  }
+}
+
+function verifyPrivateIdentifierFixture(typeProgram, typeChecker) {
+  const source = typeProgram.getSourceFile(privateIdentifierFixture);
+  if (!source) throw new Error("cannot load Hotfix private identifier fixture");
+  const diagnostics = collectHotfixClassDiagnostics(source, typeChecker);
+  const stateErrors = diagnostics.filter(
+    (item) => item.code === "tiangz.hotfix.instance-state" && item.severity === "error",
+  );
+  const privateErrors = diagnostics.filter(
+    (item) => item.code === "tiangz.hotfix.private-identifier" && item.severity === "error",
+  );
+  if (diagnostics.length !== 7 || stateErrors.length !== 2 || privateErrors.length !== 5) {
+    throw new Error(`Hotfix private identifier fixture failed: ${JSON.stringify(diagnostics)}`);
+  }
+  const locations = new Set(diagnostics.map((item) => `${item.line}:${item.column}`));
+  if (locations.size !== diagnostics.length) {
+    throw new Error(`Hotfix private identifier fixture reported duplicate diagnostics: ${JSON.stringify(diagnostics)}`);
   }
 }
 

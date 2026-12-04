@@ -25,6 +25,7 @@ type OutputCallback = unsafe extern "C" fn(
     user: *mut c_void,
 ) -> c_int;
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn ikcp_create(conv: u32, user: *mut c_void) -> *mut IKcpcb;
     fn ikcp_release(kcp: *mut IKcpcb);
@@ -101,8 +102,10 @@ pub struct KcpSession {
 // 在线程间移动 KcpSession 是安全的，但不可并发共享（未实现 Sync）。
 // SAFETY: KCP state is exclusively owned by KcpSession and the C callback kcp_output only accesses self.output
 // synchronously during &mut self calls; moving a session across threads is safe, while concurrent sharing is not (!Sync).
+#[allow(unsafe_code)]
 unsafe impl Send for KcpSession {}
 
+#[allow(unsafe_code)]
 impl KcpSession {
     pub fn new(conv: u32, config: KcpConfig) -> Result<Self> {
         Self::new_with_budget(conv, config, BufferBudget::new(SESSION_BUFFER_LIMIT))
@@ -331,6 +334,7 @@ impl KcpSession {
     }
 }
 
+#[allow(unsafe_code)]
 impl Drop for KcpSession {
     fn drop(&mut self) {
         // 先释放 C 侧句柄再释放 OutputQueue，确保 C 侧不会保留悬垂 user 指针。
@@ -362,6 +366,7 @@ fn validate_config(config: KcpConfig) -> Result<()> {
     Ok(())
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" fn kcp_output(
     buffer: *const c_char,
     length: c_int,

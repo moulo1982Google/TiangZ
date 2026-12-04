@@ -8,6 +8,7 @@
 /// messages to log.
 ///
 /// Where cores are written is decided by the host's `kernel.core_pattern`; it is only read and reported here.
+#[allow(unsafe_code)]
 pub(super) fn enable_core_dumps() -> Vec<String> {
     let mut messages = Vec::new();
     let mut limit = libc::rlimit {

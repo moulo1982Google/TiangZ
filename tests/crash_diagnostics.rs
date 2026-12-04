@@ -125,11 +125,12 @@ fn describe(output: &Output) -> String {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn suppress_windows_error_ui() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
     };
-    // 子进程继承错误模式，崩溃时不弹出 Windows 错误报告对话框。 / Children inherit the error mode, so crashes show no WER dialog.
+    // SAFETY: 仅设置进程错误模式掩码，子进程继承后崩溃时不弹出 Windows 错误报告对话框。 / Sets only the process error-mode mask so crashing children show no WER dialog.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
 }
 

@@ -70,3 +70,11 @@ tempfile = "3"
 
 [build-dependencies]
 cc = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

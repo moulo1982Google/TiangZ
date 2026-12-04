@@ -5,7 +5,9 @@ fn config() -> KcpConfig {
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn shared_kcp_budget_rejects_creation_before_c_allocation_and_returns_on_drop() {
+    // SAFETY: 纯计算 C 辅助函数，按 MTU 返回初始缓冲上界，不解引用指针。 / Pure C helper returning the initial buffer bound for the MTU without pointer dereference.
     let initial = unsafe { ets_kcp_initial_buffer_bound(u32::from(config().mtu)) } as usize;
     let budget = BufferBudget::new(initial);
     let first = KcpSession::new_with_budget(1, config(), budget.clone()).unwrap();
@@ -112,6 +114,7 @@ fn output_budget_failure_poisoning_is_reported_instead_of_silent_reliable_packet
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn duplicate_pushes_bound_ack_capacity_and_malformed_segments_cannot_exceed_mss() {
     let mut source = KcpSession::new(7, config()).unwrap();
     source.send(b"once").unwrap();
@@ -121,6 +124,7 @@ fn duplicate_pushes_bound_ack_capacity_and_malformed_segments_cannot_exceed_mss(
     let mut target = KcpSession::new_with_budget(7, config(), budget.clone()).unwrap();
     for _ in 0..65 {
         target.input(&packet).unwrap();
+        // SAFETY: target.kcp 在当前测试作用域内有效且只读查询 C 缓冲上界。 / target.kcp is valid in this test scope and is only read to query the C buffer bound.
         assert_eq!(budget.snapshot().used_bytes, unsafe {
             ets_kcp_buffer_bound(target.kcp.as_ptr())
         });
@@ -162,10 +166,14 @@ fn fragment_limit_rejects_before_cache_growth() {
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn one_datagram_ack_growth_accounts_for_intermediate_and_final_allocations() {
     let mut target = KcpSession::new(7, config()).unwrap();
+    // SAFETY: target.kcp 有效且仅只读查询当前缓冲上界。 / target.kcp is valid and only read to query the current buffer bound.
     let baseline = unsafe { ets_kcp_buffer_bound(target.kcp.as_ptr()) };
+    // SAFETY: target.kcp 有效且仅只读估算单段发送缓冲上界。 / target.kcp is valid and only read to estimate one-segment send buffer bound.
     let one_segment = unsafe { ets_kcp_send_buffer_bound(target.kcp.as_ptr(), 1) } - baseline;
+    // SAFETY: target.kcp 有效且仅只读估算 65 个 PUSH 输入后的缓冲上界。 / target.kcp is valid and only read to estimate the buffer bound after 65 PUSH segments.
     let growth = unsafe { ets_kcp_input_buffer_bound(target.kcp.as_ptr(), 65) };
     // 65 PUSH headers can grow ACK capacity through 8/16/32/64/128 in one input call.
     assert!(growth >= baseline + 65 * one_segment + (128 + 64) * 8);
@@ -183,10 +191,9 @@ fn one_datagram_ack_growth_accounts_for_intermediate_and_final_allocations() {
         assert_eq!(target.receive().unwrap(), Some(vec![]));
     }
     assert_eq!(target.receive().unwrap(), None);
-    assert_eq!(
-        unsafe { ets_kcp_buffer_bound(target.kcp.as_ptr()) },
-        baseline + 128 * 8
-    );
+    // SAFETY: target.kcp 有效且仅只读核对排空后的缓冲上界。 / target.kcp is valid and only read to verify the drained buffer bound.
+    let drained_bound = unsafe { ets_kcp_buffer_bound(target.kcp.as_ptr()) };
+    assert_eq!(drained_bound, baseline + 128 * 8);
 }
 
 #[test]

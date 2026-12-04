@@ -367,7 +367,7 @@ export abstract class EntryScene extends Scene {
     return this.config.self;
   }
 
-  get logger(): Logger {
+  override get logger(): Logger {
     return this.ctx.logger;
   }
 

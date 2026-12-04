@@ -703,6 +703,7 @@ fn run_thread_panics() {
     }
 }
 
+#[allow(unsafe_code)]
 fn trigger_self_test(mode: SelfTestMode) -> ! {
     match mode {
         SelfTestMode::Panic => panic!("TiangZ crash self-test: deliberate panic"),

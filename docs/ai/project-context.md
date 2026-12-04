@@ -1,5 +1,25 @@
 # 2026-09-16 模块拆分后的当前事实
 
+## 2026-12-04：v0.7.12 运行时异常隔离、FFI 边界与静态门禁加固
+
+本轮在保持 `app/core/public-api.lock.json`（212 Stable exports、签名 `9f6da82c6b9c`）与既有协议锁逐字节不变的前提下，完成了 TS 核心、Rust/C++ FFI、四端 Client SDK 与静态编译门禁加固（修改涉及 Rust 宿主与 `app/core`，部署前须重建宿主与启动包并重启 Process，不按纯 Hotfix 投递）：
+
+- **TS 有序 Mailbox 与生命周期隔离**：
+  - `EntryScene.dispatchActorLocationFrame` 包装 `encodeActorLocationEnvelope` 与 `ctx.sendFrame`，消除 `(1 MiB - 14B .. 1 MiB]` 单向 `actor-location` 帧因追加 14 字节信封超 `1 MiB`（`MAX_SCENE_FRAME_LEN`）触发同步抛错导致整条 V8 运行线程退出的远程 DoS 向量；仍透传 `SystemErrCode.SceneOverloaded (1011)` 以保留外部过载断链语义，其余同步错误走 `reportSystemError` 并返回 `undefined`。
+  - `EntryScene.drainOrdered` 在 `started === true`（已过准入）后隔离单帧同步异常，释放准入、计入本轮帧预算、记录 `ordered handler failed` 并继续排空后续帧（准入前仍保留 `if (!started) throw error;`）；`finishActorTransfer` 逐条隔离回放失败、`flushLatestActorLocationFrames` 在同步 `sendFrame` 成功后才累加统计。
+  - `BroadcastHub`（`pump`/`pumpEncodedSnapshot` 改用双参 `.then(onOk, onErr)` 并隔离同步 `Send*` 与 `onError`）、`SceneCallContext`（保留 `SceneNotFound (1008)` 与 `SceneOverloaded (1011)` 并用 `Object.defineProperty` 挂接 `cause`）、`TransferStagingRegistry.SweepExpired`（回滚失败保留记录并标记内部 `rollbackFailed` 阻断迟到 `Commit`/`Prepare`，继续清理其余过期项）、`SingletonRegistry.DestroyAll`/`AddComponent` 回滚错误聚合（`AggregateError`）以及同步钩子非法返回 Promise 挂接 `.catch` 记录日志。
+- **结构化错误日志与内外连接身份边界**：`ProtocolRegistry` 仅经由私有方法（`rpcErrorResponse`/`logSystemError`）传递 `error?: unknown`，不改写 `Outer`/`Inner` 线上 `response.message`，不混用外部 `Outer` 与跨进程 `Inner` `connectionId`；`Logger` 对 `Error` 启用 `WeakSet` 环保护与最大 4 层递归，提取 `name`/`message`/`stack`、字符串或数值 `code`、`cause` 以及最多 16 项的 `AggregateError.errors`。
+- **Rust / C++ FFI、锁中毒恢复与 Worker 退栈排空**：
+  - `src/native/navmesh_shim.cpp` 将 `set_error` 改为无堆分配 `std::string_view`（`noexcept`），`tz_navmesh_find_path` 使用栈数组 `dtPolyRef corridor[256]` 与空 `straightPathFlags` 实现寻路零堆分配，`DtFreeDeleter` RAII 守护 Detour 分配，所有 `extern "C"` 入口统一 `try/catch` 阻断 C++ 异常跨越 FFI；`build.rs` 拆分第一方 shim（开启编译器告警）与第三方源码。
+  - `src/kcp.rs` 将 `KcpSession.output` 改为 `Box::into_raw` + `NonNull<OutputQueue>`，`ikcp_create` 失败立即回收，`Drop` 严格先 `ikcp_release` 再 `Box::from_raw`，且所有 `ikcp_*` 调用期间不持有存活的 `&OutputQueue`/`&mut OutputQueue`；`CacheReservation::shrink_to` 与 `reconcile_cache` 改为单会话错误返回，避免异常增长拖垮共享 UDP KCP 监听器。
+  - `ConnectionWriters`、`HttpPendingRequests`、`health`、`transport` 与 `native_worker` 互斥锁改用 `unwrap_or_else(|e| e.into_inner())` 防止 `Drop` 二次 panic；`ResponseWaiter::drop` 严格保留 `submitted == true` 仅 detach 保留执行 `_permit`、`submitted == false` 移除条目释放许可的不变量，并以 `saturating_duration_since` 记录超时告警。
+  - `src/native_worker.rs` 增加单任务 `JobGuard` 与线程退出 `WorkerExitGuard`，即使 panic 载荷在 `Drop` 时二次 panic，也能结算统计、排空剩余队列（回报 `native worker terminated`）并触发 `host_wake` 与 `changed.notify_waiters()`，防止热更/停机 `drain()` 死等；`src/transport.rs` 与 `src/host.rs` 共享 `MAX_SCENE_FRAME_LEN`，并以 `DataEventReservation` 在编译期消除断线预留收缩 panic。
+- **静态门禁与四端 Client SDK 加固**：
+  - `Cargo.toml` 启用 `[lints.rust]`（`unsafe_code = "deny"`、`unsafe_op_in_unsafe_fn = "deny"`）与 `[lints.clippy]`（`undocumented_unsafe_blocks = "deny"`、`missing_safety_doc = "deny"`），仅在真实 FFI/OS 边界项局部 `#[allow(unsafe_code)]` 并配双语 `// SAFETY:`（含 Linux 专有 `src/crash_diagnostics/unix.rs`）。
+  - 根 `tsconfig.json` 启用 `isolatedModules`、`noImplicitOverride`、`noFallthroughCasesInSwitch`、`noImplicitReturns`（不启用 `verbatimModuleSyntax`，以保持 `public-api.lock.json` 零改动并兼容下游游戏模块，同时保留 `isolatedModules` 保护 `esbuild` 单文件打包）。
+  - `tools/verify_hotfix_boundary.mjs` 禁止受限 Hotfix 类声明任意 ES `#private` 成员（字段、方法、getter/setter，错误码 `tiangz.hotfix.private-identifier`，并与共享规则去重），避免复制 `prototype` 描述符后运行期 V8 私有品牌校验失败。
+  - Godot `ProtoReader` 补齐越界/溢出检测并保留合法 10 字节负数 `int32`/`int64` varint（第 10 字节 `0x01`），损坏或截断帧由生成解码器返回 `{}`（`decode_rpc_id` 返回 `0`）；TS/C++/C# `RpcSocket` 与 TS `NativeTransport` 统一收口同步发送/解码/泵送异常的单次结算与句柄清理。详见[业务开发手册](business-development-manual.md#2026-12-04v0712-异常边界ffi-与静态门禁开发约束)。
+
 ## 2026-10-13：开发检查与完整剩余实施
 
 后续同日需求方明确推进完整设计。T3 将阶段结果、unavailable/timeout/abort 与 skipped 纳入工程检查，记录实际源字节与解析包身份；P1 对齐 Developer Tools 远端 0.16.2 后新增规则到 Core/CLI/MCP，候选 0.16.3，插件候选 0.3.3。游戏试点已核为十域而非设计早期九域，方案落在游戏功能目录，框架副本不开发。实际进度见实施计划，未完成步骤不回填成绩。

@@ -17,7 +17,7 @@
       "command": "npm run codegen:client-sdk",
       "contentInputs": {
         "client_sdk/typescript/Core/Net/BrowserWebSocketTransport.ts": "e1698412440990bffd77ba7804577a54acd3d201825b23ce1fdbd705a8cff1a0",
-        "client_sdk/typescript/Core/Net/ClientError.ts": "02053d15dedfd7d6a4252ee4434d560a6dd231c3c1b85baa3ac848e8114a31de",
+        "client_sdk/typescript/Core/Net/ClientError.ts": "029f1405d885eb46d841db10a2c18ae484a7390dee9437264b2af07c6c177508",
         "client_sdk/typescript/Core/Net/ClientMessageDispatcher.ts": "35af20e07a591857f36b35ff50a5cef64db74908f173d2070fbeb6edb50347ca",
         "client_sdk/typescript/Core/Net/ClientTransport.ts": "7a2923323c2d7122b9021c0a0f18aede2022f898e09c7e248b863dafbef673f1",
         "client_sdk/typescript/Core/Net/NativeTransport.ts": "fb9517637c98f3db6fbda91fb33886c44260e966aaaffb5ebcd43ab2dfba1638",

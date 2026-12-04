@@ -100,6 +100,7 @@ struct ObjMesh {
     bounds_max: [f32; 3],
 }
 
+#[allow(unsafe_code)]
 unsafe extern "C" {
     fn tz_navmesh_build(
         vertices: *const c_float,
@@ -251,6 +252,7 @@ impl fmt::Debug for NavigationAsset {
 
 impl NavigationAsset {
     /// 从已校验资源创建共享资产；Hash 不匹配时在进入 C++ 前失败。 / Creates a shared asset from verified bytes and rejects hash drift before entering C++.
+    #[allow(unsafe_code)]
     pub fn load(bytes: Vec<u8>, expected_hash: Option<&str>) -> Result<Self> {
         let hash = sha256_hex(&bytes);
         if let Some(expected) = expected_hash
@@ -259,7 +261,7 @@ impl NavigationAsset {
             bail!("导航资源 Hash 不匹配: expected={expected}, actual={hash}");
         }
         let mut error = [0i8; ERROR_CAPACITY];
-        // SAFETY: The byte slice and error buffer stay alive for the call; the returned handle is owned below.
+        // SAFETY: 字节切片与错误缓冲区在调用期间有效；返回的句柄由下方接管并在 Drop 释放。 / The byte slice and error buffer stay alive for the call; the returned handle is owned below.
         let handle = unsafe {
             tz_navmesh_load(bytes.as_ptr(), bytes.len(), error.as_mut_ptr(), error.len())
         };
@@ -272,9 +274,10 @@ impl NavigationAsset {
     }
 
     /// 为一个MapInstance创建独立查询上下文；资产可共享，但查询临时状态绝不共享。 / Creates one query context per MapInstance; assets are shared while query scratch state is not.
+    #[allow(unsafe_code)]
     pub fn create_world(self: &Rc<Self>) -> Result<NavigationWorld> {
         let mut error = [0i8; ERROR_CAPACITY];
-        // SAFETY: The asset handle remains alive through the Rc retained by NavigationWorld.
+        // SAFETY: 资产句柄由 NavigationWorld 持有的 Rc 保证在整个查询上下文生命周期内有效。 / The asset handle remains alive through the Rc retained by NavigationWorld.
         let query = unsafe {
             tz_navmesh_query_create(self.handle.as_ptr(), error.as_mut_ptr(), error.len())
         };
@@ -299,8 +302,9 @@ impl NavigationAsset {
 }
 
 impl Drop for NavigationAsset {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: The handle was returned by tz_navmesh_load and is freed exactly once here.
+        // SAFETY: 句柄由 tz_navmesh_load 返回且仅在此处释放一次。 / The handle was returned by tz_navmesh_load and is freed exactly once here.
         unsafe { tz_navmesh_free(self.handle.as_ptr()) };
     }
 }
@@ -326,9 +330,10 @@ impl fmt::Debug for NavigationWorld {
 
 impl NavigationWorld {
     /// 将任意世界坐标投影到最近可行走面；搜索盒过小会明确返回 None。 / Projects a world point onto the nearest walkable polygon and returns None when the search box misses.
+    #[allow(unsafe_code)]
     pub fn project(&self, point: [f32; 3], half_extents: [f32; 3]) -> Option<[f32; 3]> {
         let mut projected = [0.0; 3];
-        // SAFETY: All pointers reference fixed-size arrays and the native handle remains valid for self's lifetime.
+        // SAFETY: 所有指针均指向固定长度数组，原生查询句柄在 self 生命周期内有效。 / All pointers reference fixed-size arrays and the native handle remains valid for self's lifetime.
         let ok = unsafe {
             tz_navmesh_project(
                 self.query.as_ptr(),
@@ -341,6 +346,7 @@ impl NavigationWorld {
     }
 
     /// 返回拐点路径而非逐帧位置；调用方应限制 max_points，避免把寻路误用成高频 getter。 / Returns path corners rather than per-frame positions; callers should bound max_points.
+    #[allow(unsafe_code)]
     pub fn find_path(
         &self,
         start: [f32; 3],
@@ -356,7 +362,7 @@ impl NavigationWorld {
         }
         let mut flat_points = vec![0.0f32; max_points * 3];
         let mut point_count = 0;
-        // SAFETY: Output storage has max_points * 3 floats and all input arrays remain alive for the call.
+        // SAFETY: 输出缓冲区包含 max_points * 3 个 f32，所有输入数组在调用期间保持有效。 / Output storage has max_points * 3 floats and all input arrays remain alive for the call.
         let ok = unsafe {
             tz_navmesh_find_path(
                 self.query.as_ptr(),
@@ -378,6 +384,7 @@ impl NavigationWorld {
     }
 
     /// 沿可行走面推进一个短步长并返回新的Polygon引用；调用方可缓存引用，避免每Tick重复定位。 / Moves one short step along the walkable surface and returns a cacheable polygon reference.
+    #[allow(unsafe_code)]
     pub fn move_along_surface(
         &self,
         start: [f32; 3],
@@ -387,7 +394,7 @@ impl NavigationWorld {
     ) -> Option<NavigationSurfaceMove> {
         let mut position = start;
         let mut result_ref = 0_u64;
-        // SAFETY: All arrays remain alive for the call and the query belongs to this world.
+        // SAFETY: 所有输入输出数组在调用期间有效，查询句柄由当前 NavigationWorld 独占持有。 / All arrays remain alive for the call and the query belongs to this world.
         let ok = unsafe {
             tz_navmesh_move_along_surface(
                 self.query.as_ptr(),
@@ -406,6 +413,7 @@ impl NavigationWorld {
     }
 
     /// 沿NavMesh表面检测直线阻挡；未命中时position等于终点且normal为零。 / Raycasts across the NavMesh surface; a miss returns the end position and a zero normal.
+    #[allow(unsafe_code)]
     pub fn raycast(
         &self,
         start: [f32; 3],
@@ -415,7 +423,7 @@ impl NavigationWorld {
         let mut fraction = 0.0;
         let mut position = [0.0; 3];
         let mut normal = [0.0; 3];
-        // SAFETY: All arrays remain alive for the call and output buffers have exactly three floats.
+        // SAFETY: 所有输入数组在调用期间有效，输出缓冲区均为固定 3 个 f32。 / All arrays remain alive for the call and output buffers have exactly three floats.
         let ok = unsafe {
             tz_navmesh_raycast(
                 self.query.as_ptr(),
@@ -436,9 +444,10 @@ impl NavigationWorld {
     }
 
     /// 按输入Y选择最近可行走层并返回其地面高度。 / Samples the nearest walkable layer selected by the input Y coordinate.
+    #[allow(unsafe_code)]
     pub fn sample_height(&self, point: [f32; 3], half_extents: [f32; 3]) -> Option<f32> {
         let mut height = 0.0;
-        // SAFETY: Input arrays and scalar output remain valid for the native call.
+        // SAFETY: 输入数组与标量输出缓冲区在原生调用期间有效。 / Input arrays and scalar output remain valid for the native call.
         let ok = unsafe {
             tz_navmesh_sample_height(
                 self.query.as_ptr(),
@@ -492,6 +501,7 @@ impl NavigationWorld {
      * 每逻辑帧限额提交障碍命令并重建受影响Tile；业务不得循环调用直到完成。
      * Applies bounded obstacle commands and affected-tile rebuilds once per game tick.
      */
+    #[allow(unsafe_code)]
     pub fn update_obstacles(
         &mut self,
         max_commands: u32,
@@ -557,7 +567,7 @@ impl NavigationWorld {
         let mut error = [0i8; ERROR_CAPACITY];
         let mut rebuilt_tiles = 0;
         let mut up_to_date = 0;
-        // SAFETY: The query is instance-owned and all scalar outputs remain valid for the call.
+        // SAFETY: 查询句柄由当前实例独占，所有标量输出与错误缓冲区在调用期间有效。 / The query is instance-owned and all scalar outputs remain valid for the call.
         let ok = unsafe {
             tz_navmesh_obstacle_update(
                 self.query.as_ptr(),
@@ -619,13 +629,14 @@ fn validate_obstacle(obstacle_id: u32, specification: NavigationBoxObstacle) -> 
     Ok(())
 }
 
+#[allow(unsafe_code)]
 fn native_add_box_obstacle(
     query: NonNull<c_void>,
     specification: NavigationBoxObstacle,
 ) -> Result<u64> {
     let mut error = [0i8; ERROR_CAPACITY];
     let mut native_ref = 0;
-    // SAFETY: The query and fixed-size arrays stay valid for the duration of the native call.
+    // SAFETY: 查询句柄与定长数组在原生调用期间保持有效。 / The query and fixed-size arrays stay valid for the duration of the native call.
     let ok = unsafe {
         tz_navmesh_obstacle_add_box(
             query.as_ptr(),
@@ -643,9 +654,10 @@ fn native_add_box_obstacle(
     Ok(native_ref)
 }
 
+#[allow(unsafe_code)]
 fn native_remove_obstacle(query: NonNull<c_void>, native_ref: u64) -> Result<()> {
     let mut error = [0i8; ERROR_CAPACITY];
-    // SAFETY: The native reference belongs to this instance-owned query.
+    // SAFETY: 原生障碍引用属于当前实例独占的查询句柄。 / The native reference belongs to this instance-owned query.
     let ok = unsafe {
         tz_navmesh_obstacle_remove(query.as_ptr(), native_ref, error.as_mut_ptr(), error.len())
     };
@@ -656,8 +668,9 @@ fn native_remove_obstacle(query: NonNull<c_void>, native_ref: u64) -> Result<()>
 }
 
 impl Drop for NavigationWorld {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: The query was returned by tz_navmesh_query_create and is freed exactly once here.
+        // SAFETY: 查询句柄由 tz_navmesh_query_create 返回且仅在此处释放一次。 / The query was returned by tz_navmesh_query_create and is freed exactly once here.
         unsafe { tz_navmesh_query_free(self.query.as_ptr()) };
     }
 }
@@ -697,6 +710,7 @@ impl NavigationAssetCache {
 }
 
 /// 读取 OBJ 并离线烘焙；这里只接受三角面，避免工具静默改变美术输入。 / Reads and bakes an OBJ offline, accepting triangles only to avoid silently changing authored geometry.
+#[allow(unsafe_code)]
 pub fn bake_obj(source: &Path, config: NavBuildConfig) -> Result<(Vec<u8>, NavAssetMetadataSeed)> {
     let mesh = parse_obj(source)?;
     let vertex_count = mesh.vertices.len() / 3;
@@ -706,7 +720,7 @@ pub fn bake_obj(source: &Path, config: NavBuildConfig) -> Result<(Vec<u8>, NavAs
         len: 0,
     };
     let mut error = [0i8; ERROR_CAPACITY];
-    // SAFETY: Input buffers remain alive for the call and native output is copied before being released.
+    // SAFETY: 输入几何缓冲在调用期间保持有效，原生输出会在释放前拷贝到 Vec。 / Input buffers remain alive for the call and native output is copied before being released.
     let ok = unsafe {
         tz_navmesh_build(
             mesh.vertices.as_ptr(),
@@ -727,9 +741,9 @@ pub fn bake_obj(source: &Path, config: NavBuildConfig) -> Result<(Vec<u8>, NavAs
     if output.data.is_null() || output.len == 0 {
         bail!("Recast 没有生成任何可行走 Tile / Recast produced no walkable tiles");
     }
-    // SAFETY: Native output owns output.len initialized bytes until tz_navmesh_bytes_free is called.
+    // SAFETY: 原生输出在调用 tz_navmesh_bytes_free 前持有 output.len 字节已初始化数据。 / Native output owns output.len initialized bytes until tz_navmesh_bytes_free is called.
     let bytes = unsafe { std::slice::from_raw_parts(output.data, output.len).to_vec() };
-    // SAFETY: This is the matching release function for tz_navmesh_build output.
+    // SAFETY: 与 tz_navmesh_build 输出配对的唯一释放函数。 / This is the matching release function for tz_navmesh_build output.
     unsafe { tz_navmesh_bytes_free(output) };
     Ok((
         bytes,

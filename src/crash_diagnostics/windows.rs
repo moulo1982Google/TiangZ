@@ -51,14 +51,16 @@ static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 ///
 /// Work runs on a pre-created thread because a stack-overflowing thread has too little stack left
 /// to call MiniDumpWriteDump directly.
+#[allow(unsafe_code)]
 pub(super) fn install() -> Result<(), String> {
-    // SAFETY: 创建匿名自动复位事件，参数均为合法空指针。 / Creates anonymous auto-reset events with valid null arguments.
+    // SAFETY: 创建匿名自动复位事件，参数均为合法空指针。 / Creates an anonymous auto-reset event with valid null arguments.
     let request = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    // SAFETY: 创建匿名自动复位事件，参数均为合法空指针。 / Creates an anonymous auto-reset event with valid null arguments.
     let done = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     if request.is_null() || done.is_null() {
-        return Err(format!("CreateEventW failed: {}", unsafe {
-            GetLastError()
-        }));
+        // SAFETY: 读取当前线程最近一次 Win32 错误码，无指针或状态前置条件。 / Reads the calling thread's last Win32 error code with no pointer preconditions.
+        let error = unsafe { GetLastError() };
+        return Err(format!("CreateEventW failed: {error}"));
     }
     let (request, done) = (request as usize, done as usize);
     std::thread::Builder::new()
@@ -75,6 +77,7 @@ pub(super) fn install() -> Result<(), String> {
     Ok(())
 }
 
+#[allow(unsafe_code)]
 unsafe extern "system" fn unhandled_exception_filter(pointers: *const EXCEPTION_POINTERS) -> i32 {
     let Some(channel) = CHANNEL.get() else {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -97,15 +100,18 @@ unsafe extern "system" fn unhandled_exception_filter(pointers: *const EXCEPTION_
     }
 }
 
+#[allow(unsafe_code)]
 fn writer_loop(request: HANDLE, done: HANDLE) {
     loop {
         // SAFETY: 事件句柄在进程生命周期内有效。 / Event handles stay valid for the process lifetime.
         unsafe { WaitForSingleObject(request, INFINITE) };
         let _ = std::panic::catch_unwind(write_native_crash);
+        // SAFETY: 事件句柄在进程生命周期内有效，通知等待中的崩溃线程已完成写入。 / Event handle stays valid for the process lifetime and signals the waiting crashing thread.
         unsafe { SetEvent(done) };
     }
 }
 
+#[allow(unsafe_code)]
 fn write_native_crash() {
     let Some(crash) = state() else { return };
     let pointers = POINTERS.load(Ordering::SeqCst);
@@ -168,6 +174,7 @@ fn write_native_crash() {
     });
 }
 
+#[allow(unsafe_code)]
 fn write_mini_dump(
     settings: &CrashSettings,
     stem: &str,
@@ -200,6 +207,7 @@ fn write_mini_dump(
         )
     };
     if written == 0 {
+        // SAFETY: 读取当前线程最近一次 Win32 错误码，无指针或状态前置条件。 / Reads the calling thread's last Win32 error code with no pointer preconditions.
         let error = unsafe { GetLastError() };
         drop(file);
         let _ = std::fs::remove_file(&path);

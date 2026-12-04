@@ -2,7 +2,7 @@ import type { ClientEndpoint } from "./ClientTransport";
 import { formatEndpoint } from "./ClientTransport";
 
 export class ClientSdkError extends Error {
-  constructor(message: string, readonly cause?: unknown) {
+  constructor(message: string, override readonly cause?: unknown) {
     super(message);
     this.name = "ClientSdkError";
   }

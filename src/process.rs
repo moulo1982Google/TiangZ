@@ -333,26 +333,28 @@ struct V8GcMetrics {
     started_at: Cell<Option<Instant>>,
 }
 
+#[allow(unsafe_code)]
 extern "C" fn v8_gc_prologue(
     _isolate: deno_core::v8::UnsafeRawIsolatePtr,
     _gc_type: deno_core::v8::GCType,
     _flags: deno_core::v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
-    // 注册者保证Box地址稳定且比isolate存活更久，回调只在所属V8线程使用。
-    // The registering owner keeps this Box stable and alive beyond the isolate, on its V8 thread only.
+    // SAFETY: 注册者保证 Box 地址稳定且比 isolate 存活更久，回调只在所属 V8 线程使用。
+    // SAFETY: The registering owner keeps this Box stable and alive beyond the isolate, on its V8 thread only.
     let metrics = unsafe { &*data.cast::<V8GcMetrics>() };
     metrics.started_at.set(Some(Instant::now()));
 }
 
+#[allow(unsafe_code)]
 extern "C" fn v8_gc_epilogue(
     _isolate: deno_core::v8::UnsafeRawIsolatePtr,
     _gc_type: deno_core::v8::GCType,
     _flags: deno_core::v8::GCCallbackFlags,
     data: *mut c_void,
 ) {
-    // 生命周期与线程约束同prologue；只通过Cell写入共享对象。
-    // Follow the prologue lifetime/thread contract and mutate the shared object only through Cell.
+    // SAFETY: 生命周期与线程约束同 prologue；只通过 Cell 写入共享对象。
+    // SAFETY: Follows the prologue lifetime/thread contract and mutates the shared object only through Cell.
     let metrics = unsafe { &*data.cast::<V8GcMetrics>() };
     metrics.count.set(metrics.count.get() + 1);
     if let Some(started_at) = metrics.started_at.take() {
