@@ -12,11 +12,11 @@ export interface PreparedTransferOptions<TSnapshot, TTarget> {
 
 /**
  * 同步准备并提交一次Entity迁移；提交前失败时销毁未公开目标。
- * Capture、Prepare与Commit不得返回Promise，避免迁移快照跨越Hotfix切换点。
+ * Capture、Prepare、Commit与Rollback不得返回Promise，避免迁移快照跨越Hotfix切换点。
  *
  * Prepares and commits one Entity migration synchronously, disposing the
- * unpublished target when a pre-commit step fails. Capture, Prepare, and Commit
- * must not return Promises, so a snapshot cannot cross a Hotfix switch point.
+ * unpublished target when a pre-commit step fails. Capture, Prepare, Commit,
+ * and Rollback must not return Promises, so a snapshot cannot cross a Hotfix switch point.
  */
 export function CommitPreparedTransfer<TSnapshot, TTarget>(
   options: PreparedTransferOptions<TSnapshot, TTarget>,
@@ -35,7 +35,12 @@ export function CommitPreparedTransfer<TSnapshot, TTarget>(
   } catch (error) {
     if (target === undefined) throw error;
     try {
-      options.Rollback(target);
+      const rollback = options.Rollback(target) as unknown;
+      rejectAsyncTransferHook(
+        rollback,
+        "entity transfer rollback must be synchronous",
+        "Rollback",
+      );
     } catch (rollbackError) {
       throw new AggregateError(
         [error, rollbackError],
@@ -182,7 +187,13 @@ export class TransferStagingRegistry<TTarget> {
     }
     if (record.stage === "aborted") return false;
     try {
-      record.rollback(record.target);
+      const rollback = record.rollback(record.target) as unknown;
+      rejectAsyncTransferHook(
+        rollback,
+        "transfer staging rollback must be synchronous",
+        "Rollback",
+        transferId,
+      );
       record.rollbackFailed = false;
     } catch (error) {
       record.rollbackFailed = true;
@@ -206,7 +217,13 @@ export class TransferStagingRegistry<TTarget> {
       if (now - record.changedAtMs < ttl) continue;
       if (record.stage === "prepared") {
         try {
-          record.rollback(record.target);
+          const rollback = record.rollback(record.target) as unknown;
+          rejectAsyncTransferHook(
+            rollback,
+            "transfer staging rollback must be synchronous",
+            "Rollback",
+            transferId,
+          );
           record.rollbackFailed = false;
         } catch (error) {
           record.rollbackFailed = true;
@@ -267,9 +284,16 @@ export class TransferStagingRegistry<TTarget> {
     for (const [transferId, record] of this.records) {
       if (record.stage !== "prepared") continue;
       try {
-        record.rollback(record.target);
+        const rollback = record.rollback(record.target) as unknown;
+        rejectAsyncTransferHook(
+          rollback,
+          "transfer staging rollback must be synchronous",
+          "Rollback",
+          transferId,
+        );
         record.stage = "aborted";
       } catch (error) {
+        record.rollbackFailed = true;
         firstError ??= new Error(`failed to abort staged transfer ${transferId}`, {
           cause: error,
         });

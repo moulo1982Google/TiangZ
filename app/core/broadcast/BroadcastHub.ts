@@ -164,11 +164,18 @@ export class BroadcastHub {
     } catch (error) {
       return Promise.reject(error);
     }
-    return Promise.all(
-      routedAudiences.map((routed) =>
-        this.publishRouted(routed, descriptor, items, tick, sharedFrame)
-      ),
-    ).then(() => undefined);
+    const deliveries: Promise<void>[] = [];
+    try {
+      for (const routed of routedAudiences) {
+        deliveries.push(
+          this.publishRouted(routed, descriptor, items, tick, sharedFrame),
+        );
+      }
+    } catch (error) {
+      observeOrphanedDeliveries(deliveries);
+      throw error;
+    }
+    return Promise.all(deliveries).then(() => undefined);
   }
 
   /**
@@ -192,12 +199,22 @@ export class BroadcastHub {
     if (itemCount === 0 || audience.routes.length === 0) return Promise.resolve();
     this.validateAudience(audience);
     const routedAudiences = splitAudienceByRoute(audience);
-    const deliveries = routedAudiences.map((routed) => this.enqueueEncodedLatest(
-      routedChannelKey(audience.key, routed.routes[0]!.route),
-      descriptorName,
-      undefined,
-      { audience: routed, frame, itemCount },
-    ));
+    const deliveries: Promise<void>[] = [];
+    try {
+      for (const routed of routedAudiences) {
+        deliveries.push(
+          this.enqueueEncodedLatest(
+            routedChannelKey(audience.key, routed.routes[0]!.route),
+            descriptorName,
+            undefined,
+            { audience: routed, frame, itemCount },
+          ),
+        );
+      }
+    } catch (error) {
+      observeOrphanedDeliveries(deliveries);
+      throw error;
+    }
     return deliveries.length === 1
       ? deliveries[0]
       : Promise.all(deliveries).then(() => undefined);
@@ -227,13 +244,21 @@ export class BroadcastHub {
         batchesByRoute.set(route, routeBatches);
       }
     }
-    const deliveries = [...batchesByRoute].map(([route, routeBatches]) =>
-      this.enqueueEncodedLatest(
-        routedChannelKey(audienceKey, route),
-        descriptorName,
-        routeBatches,
-      )
-    );
+    const deliveries: Promise<void>[] = [];
+    try {
+      for (const [route, routeBatches] of batchesByRoute) {
+        deliveries.push(
+          this.enqueueEncodedLatest(
+            routedChannelKey(audienceKey, route),
+            descriptorName,
+            routeBatches,
+          ),
+        );
+      }
+    } catch (error) {
+      observeOrphanedDeliveries(deliveries);
+      throw error;
+    }
     if (deliveries.length === 0) return Promise.resolve();
     return deliveries.length === 1
       ? deliveries[0]
@@ -381,11 +406,21 @@ export class BroadcastHub {
       routeFramesForGate.push(item);
       framesByRoute.set(item.route, routeFramesForGate);
     }
-    const deliveries = [...framesByRoute].map(([route, frames]) => this.enqueueRouteFrames(
-      routedChannelKey(audienceKey, route),
-      descriptorName,
-      frames,
-    ));
+    const deliveries: Promise<void>[] = [];
+    try {
+      for (const [route, frames] of framesByRoute) {
+        deliveries.push(
+          this.enqueueRouteFrames(
+            routedChannelKey(audienceKey, route),
+            descriptorName,
+            frames,
+          ),
+        );
+      }
+    } catch (error) {
+      observeOrphanedDeliveries(deliveries);
+      throw error;
+    }
     if (deliveries.length === 0) return Promise.resolve();
     return deliveries.length === 1
       ? deliveries[0]
@@ -735,7 +770,7 @@ export class BroadcastHub {
         const message = descriptor.makeMessage(items, tick);
         frame = packFrame(descriptor.message.msgcode, descriptor.message.codec.encode(message));
       } catch (error) {
-        this.complete(channel, descriptor, startedAt, deferred, error);
+        this.complete(channel, descriptor, startedAt, deferred, false, error);
         return;
       }
     }
@@ -758,13 +793,13 @@ export class BroadcastHub {
         );
     } catch (error) {
       this.recordDispatch(monotonicNow() - dispatchStartedAt);
-      this.complete(channel, descriptor, startedAt, deferred, error);
+      this.complete(channel, descriptor, startedAt, deferred, false, error);
       return;
     }
     this.recordDispatch(monotonicNow() - dispatchStartedAt);
     void Promise.resolve(delivery).then(
-      () => this.complete(channel, descriptor, startedAt, deferred),
-      (error) => this.complete(channel, descriptor, startedAt, deferred, error),
+      () => this.complete(channel, descriptor, startedAt, deferred, true),
+      (error) => this.complete(channel, descriptor, startedAt, deferred, false, error),
     );
   }
 
@@ -773,6 +808,7 @@ export class BroadcastHub {
     descriptor: BroadcastDescriptor<TItem, TMessage>,
     startedAt: number,
     deferred: readonly Deferred[],
+    succeeded: boolean,
     error?: unknown,
   ): void {
     const durationMs = Math.max(0, monotonicNow() - startedAt);
@@ -781,7 +817,7 @@ export class BroadcastHub {
     this.metrics.totalDurationMs += durationMs;
     channel.inFlight = false;
     channel.inFlightItems = 0;
-    if (error === undefined) {
+    if (succeeded) {
       this.metrics.broadcastsCompleted += 1;
       for (const item of deferred) item.resolve();
     } else {
@@ -840,15 +876,17 @@ export class BroadcastHub {
           for (const batch of job.batches!) {
             sends.push(this.transport.Send(batch.audience, batch.frame, "latest"));
           }
+          delivery = Promise.all(sends).then(() => undefined);
         } catch (error) {
-          for (const pending of sends) void Promise.resolve(pending).catch(() => {});
-          throw error;
+          if (sends.length === 0) throw error;
+          // 已有子批次在途时等待其全部落定再释放频道，防止后续快照超车破坏同一 Gate 顺序。
+          // Wait for already-started sub-batches to settle before releasing the channel so later snapshots cannot overtake them on the same Gate.
+          delivery = Promise.allSettled(sends).then(() => Promise.reject(error));
         }
-        delivery = Promise.all(sends).then(() => undefined);
       }
     } catch (error) {
       this.recordDispatch(monotonicNow() - dispatchStartedAt);
-      this.completeEncodedSnapshot(channel, descriptorName, startedAt, job.deferred, error);
+      this.completeEncodedSnapshot(channel, descriptorName, startedAt, job.deferred, false, error);
       return;
     }
     this.recordDispatch(monotonicNow() - dispatchStartedAt);
@@ -858,12 +896,14 @@ export class BroadcastHub {
         descriptorName,
         startedAt,
         job.deferred,
+        true,
       ),
       (error) => this.completeEncodedSnapshot(
         channel,
         descriptorName,
         startedAt,
         job.deferred,
+        false,
         error,
       ),
     );
@@ -874,6 +914,7 @@ export class BroadcastHub {
     descriptorName: string,
     startedAt: number,
     deferred: readonly Deferred[],
+    succeeded: boolean,
     error?: unknown,
   ): void {
     const durationMs = Math.max(0, monotonicNow() - startedAt);
@@ -882,7 +923,7 @@ export class BroadcastHub {
     this.metrics.totalDurationMs += durationMs;
     channel.inFlight = false;
     channel.inFlightItems = 0;
-    if (error === undefined) {
+    if (succeeded) {
       this.metrics.broadcastsCompleted += 1;
       for (const item of deferred) item.resolve();
     } else {
@@ -954,6 +995,10 @@ function splitAudienceByRoute(audience: BroadcastAudience): BroadcastAudience[] 
 
 function routedChannelKey(audienceKey: string, route: string): string {
   return `${audienceKey}\0route:${route}`;
+}
+
+function observeOrphanedDeliveries(deliveries: readonly Promise<void>[]): void {
+  for (const pending of deliveries) void Promise.resolve(pending).catch(() => {});
 }
 
 /** 隔离诊断回调异常，防止阻断队列推进与空频道清理。 / Isolates diagnostic callback throws so they cannot block queue advancement or empty-channel cleanup. */

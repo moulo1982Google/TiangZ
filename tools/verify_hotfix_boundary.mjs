@@ -107,41 +107,8 @@ function reportDependencies(diagnostics) {
   }
 }
 
-function collectHotfixClassDiagnostics(tree, typeChecker) {
-  const diagnostics = [...hotfixClassDiagnostics(tree, typeChecker)];
-  const reportedLocations = new Set(
-    diagnostics.map((item) => `${item.line}:${item.column}`),
-  );
-  const visit = (node) => {
-    if (ts.isClassDeclaration(node)) {
-      const kind = restrictedDecoratorKind(node, typeChecker);
-      if (kind) {
-        for (const member of node.members) {
-          if (!member.name || !ts.isPrivateIdentifier(member.name)) continue;
-          const position = tree.getLineAndCharacterOfPosition(member.getStart(tree));
-          const line = position.line + 1;
-          const column = position.character + 1;
-          if (reportedLocations.has(`${line}:${column}`)) continue;
-          reportedLocations.add(`${line}:${column}`);
-          diagnostics.push({
-            code: "tiangz.hotfix.private-identifier",
-            severity: "error",
-            file: tree.fileName,
-            line,
-            column,
-            message: `${kind}类不能声明 ES 私有成员 ${member.name.text}；Hotfix 仅复制 prototype 描述符，私有品牌槽在目标 Model 实例上无法通过 V8 品牌校验。 / Behavior classes must not declare ES private member ${member.name.text}; Hotfix copies prototype descriptors without private brand slots.`,
-          });
-        }
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(tree);
-  return diagnostics;
-}
-
 function inspectHotfixClasses(file, tree, typeChecker) {
-  for (const item of collectHotfixClassDiagnostics(tree, typeChecker)) {
+  for (const item of hotfixClassDiagnostics(tree, typeChecker)) {
     const text = `${relative(file)}:${item.line}:${item.column}: [${item.code}] ${item.message}`;
     if (item.severity === "error") errors.push(text);
     else console.warn(`warning ${text}`);
@@ -165,7 +132,7 @@ function verifyDecoratorAliasFixture(typeProgram, typeChecker) {
     }
   }
   if (recognized.get("UnrelatedDecoratorClass") !== undefined) throw new Error("Hotfix decorator self-test failed: unrelated same-name decorator must not be treated as Core");
-  const diagnostics = collectHotfixClassDiagnostics(source, typeChecker);
+  const diagnostics = hotfixClassDiagnostics(source, typeChecker);
   if (diagnostics.length !== 7 || diagnostics.some(item => item.code !== "tiangz.hotfix.instance-state" || item.severity !== "error")) {
     throw new Error(`Hotfix member fixture failed: ${JSON.stringify(diagnostics)}`);
   }
@@ -174,7 +141,7 @@ function verifyDecoratorAliasFixture(typeProgram, typeChecker) {
 function verifyPrivateIdentifierFixture(typeProgram, typeChecker) {
   const source = typeProgram.getSourceFile(privateIdentifierFixture);
   if (!source) throw new Error("cannot load Hotfix private identifier fixture");
-  const diagnostics = collectHotfixClassDiagnostics(source, typeChecker);
+  const diagnostics = hotfixClassDiagnostics(source, typeChecker);
   const stateErrors = diagnostics.filter(
     (item) => item.code === "tiangz.hotfix.instance-state" && item.severity === "error",
   );

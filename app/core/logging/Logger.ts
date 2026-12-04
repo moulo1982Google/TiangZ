@@ -91,21 +91,92 @@ export const CoreLogger = new Logger("core", { category: "framework" });
 
 const MAX_ERROR_DEPTH = 4;
 const MAX_AGGREGATE_ERRORS = 16;
+const MAX_OBJECT_DEPTH = 12;
 
-function serializeErrorNested(value: unknown, seen: WeakSet<object>, depth: number): unknown {
-  if (typeof value === "bigint") return value.toString();
-  if (value instanceof Error) return serializeError(value, seen, depth);
-  if (typeof value === "object" && value !== null) {
-    if (seen.has(value)) return "[Circular]";
-    if (depth >= MAX_ERROR_DEPTH) return "[Truncated]";
-  }
-  return value;
+function isPassthroughObject(value: object): boolean {
+  return (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof Boolean
+  );
 }
 
-function serializeError(error: Error, seen: WeakSet<object>, depth: number): unknown {
-  if (seen.has(error)) return "[Circular]";
-  if (depth >= MAX_ERROR_DEPTH) return "[Truncated]";
-  seen.add(error);
+function normalizeLogValue(
+  value: unknown,
+  ancestors: Set<object>,
+  errorDepth: number,
+  objectDepth: number,
+): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (value === null || typeof value !== "object") return value;
+  if (ancestors.has(value)) return "[Circular]";
+
+  if (value instanceof Error) {
+    if (errorDepth >= MAX_ERROR_DEPTH) return "[Truncated]";
+    ancestors.add(value);
+    try {
+      return serializeError(value, ancestors, errorDepth, objectDepth);
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+
+  if (isPassthroughObject(value)) return value;
+
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    if (objectDepth >= MAX_OBJECT_DEPTH) return "[Truncated]";
+    ancestors.add(value);
+    try {
+      const jsonValue = (value as { toJSON: () => unknown }).toJSON();
+      if (jsonValue === value) return "[Circular]";
+      return normalizeLogValue(jsonValue, ancestors, errorDepth, objectDepth + 1);
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (objectDepth >= MAX_OBJECT_DEPTH) return "[Truncated]";
+    ancestors.add(value);
+    try {
+      return value.map((item) =>
+        normalizeLogValue(item, ancestors, errorDepth, objectDepth + 1),
+      );
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+
+  if (objectDepth >= MAX_OBJECT_DEPTH) return "[Truncated]";
+  ancestors.add(value);
+  try {
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      normalized[key] = normalizeLogValue(
+        (value as Record<string, unknown>)[key],
+        ancestors,
+        errorDepth,
+        objectDepth + 1,
+      );
+    }
+    return normalized;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function serializeError(
+  error: Error,
+  ancestors: Set<object>,
+  errorDepth: number,
+  objectDepth: number,
+): Record<string, unknown> {
   const serialized: Record<string, unknown> = {
     name: error.name,
     message: error.message,
@@ -117,7 +188,7 @@ function serializeError(error: Error, seen: WeakSet<object>, depth: number): unk
   }
   const cause = (error as { cause?: unknown }).cause;
   if (cause !== undefined) {
-    serialized.cause = serializeErrorNested(cause, seen, depth + 1);
+    serialized.cause = normalizeLogValue(cause, ancestors, errorDepth + 1, objectDepth);
   }
   const candidateErrors = (error as { errors?: unknown }).errors;
   const rawErrors = error instanceof AggregateError
@@ -126,11 +197,20 @@ function serializeError(error: Error, seen: WeakSet<object>, depth: number): unk
     ? candidateErrors
     : undefined;
   if (rawErrors !== undefined) {
-    serialized.errors = rawErrors
-      .slice(0, MAX_AGGREGATE_ERRORS)
-      .map((item) => serializeErrorNested(item, seen, depth + 1));
-    if (rawErrors.length > MAX_AGGREGATE_ERRORS) {
-      serialized.truncatedErrors = rawErrors.length - MAX_AGGREGATE_ERRORS;
+    if (ancestors.has(rawErrors)) {
+      serialized.errors = "[Circular]";
+    } else {
+      ancestors.add(rawErrors);
+      try {
+        serialized.errors = rawErrors
+          .slice(0, MAX_AGGREGATE_ERRORS)
+          .map((item) => normalizeLogValue(item, ancestors, errorDepth + 1, objectDepth));
+      } finally {
+        ancestors.delete(rawErrors);
+      }
+      if (rawErrors.length > MAX_AGGREGATE_ERRORS) {
+        serialized.truncatedErrors = rawErrors.length - MAX_AGGREGATE_ERRORS;
+      }
     }
   }
   return serialized;
@@ -138,14 +218,10 @@ function serializeError(error: Error, seen: WeakSet<object>, depth: number): unk
 
 function serialize(value: unknown): string {
   try {
-    const seenErrors = new WeakSet<object>();
-    return JSON.stringify(value, (_key, nested) => {
-      if (typeof nested === "bigint") return nested.toString();
-      if (nested instanceof Error) {
-        return serializeError(nested, seenErrors, 0);
-      }
-      return nested;
-    });
+    const normalized = normalizeLogValue(value, new Set<object>(), 0, 0);
+    return JSON.stringify(normalized, (_key, nested) =>
+      typeof nested === "bigint" ? nested.toString() : nested,
+    );
   } catch (error) {
     return JSON.stringify({
       serializationError: error instanceof Error ? error.message : String(error),

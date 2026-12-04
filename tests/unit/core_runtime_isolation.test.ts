@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Logger } from "../../app/core/logging/Logger";
+import { ActorLocationEnvelopeHeaderBytes } from "../../app/core/process/ActorLocation";
 import { EntryScene } from "../../app/core/process/EntryScene";
 import { ProcessRuntime } from "../../app/core/process/ProcessRuntime";
 import { entryScene } from "../../app/core/process/registry";
@@ -14,6 +15,7 @@ import { SystemErrCode } from "../../app/core/protocol/SystemErrCode";
 import { ProcessHost } from "../../app/core/runtime/host";
 import { actor } from "../../app/core/runtime/metadata";
 import { ActorUnit } from "../../app/core/runtime/Unit";
+import { captureHostLogs } from "./helpers/capture_host_logs";
 
 // 仅夹具使用的边界 Codec；真实业务仍走生成协议。 / Boundary-only fixture codec; real gameplay uses generated protocols.
 const jsonCodec = <T>(): Codec<T> => ({
@@ -196,55 +198,12 @@ class IsolationMapScene extends EntryScene {
   }
 }
 
-interface CapturedHostLog {
-  level: number;
-  target: string;
-  category: string;
-  message: string;
-  attributes: Record<string, unknown>;
-}
-
-function captureHostLogs(): { logs: CapturedHostLog[]; restore: () => void } {
-  const logs: CapturedHostLog[] = [];
-  const globals = globalThis as typeof globalThis & {
-    __hostLog?: (
-      level: number,
-      target: string,
-      category: string,
-      message: string,
-      attributes: string,
-    ) => void;
-    __hostLogMinLevel?: number;
-  };
-  const prevLog = globals.__hostLog;
-  const prevMin = globals.__hostLogMinLevel;
-  globals.__hostLogMinLevel = 0;
-  globals.__hostLog = (level, target, category, message, attributes) => {
-    logs.push({
-      level,
-      target,
-      category,
-      message,
-      attributes: JSON.parse(attributes) as Record<string, unknown>,
-    });
-  };
-  return {
-    logs,
-    restore: () => {
-      if (prevLog === undefined) delete globals.__hostLog;
-      else globals.__hostLog = prevLog;
-      if (prevMin === undefined) delete globals.__hostLogMinLevel;
-      else globals.__hostLogMinLevel = prevMin;
-    },
-  };
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 describe("T-P0-2 EntryScene runtime isolation", () => {
-  test("client one-way actor-location frame in (1 MiB - 14B .. 1 MiB] fails cleanly without crashing ordered drain", async () => {
+  test("client one-way actor-location frame in (1 MiB - 22B .. 1 MiB] fails cleanly without crashing ordered drain", async () => {
     const capture = captureHostLogs();
     const gateConfig: SceneConfig = {
       name: "gate-iso",
@@ -266,10 +225,11 @@ describe("T-P0-2 EntryScene runtime isolation", () => {
     });
     await runtime.start();
     try {
-      // Frame length is 1 MiB - 10B (valid client frame <= 1 MiB), which becomes 1 MiB + 12B after 22B ActorLocation envelope.
-      const nearLimitPayload = new Uint8Array(1024 * 1024 - 12);
+      // Frame length is 1 MiB - 20B (valid client frame <= 1 MiB), which becomes 1 MiB + 2B after the 22B ActorLocation envelope header.
+      expect(ActorLocationEnvelopeHeaderBytes).toBe(22);
+      const nearLimitPayload = new Uint8Array(1_048_576 - 22);
       const nearLimitFrame = packFrame(ActorOneWay.msgcode, nearLimitPayload);
-      expect(nearLimitFrame.length).toBe(1024 * 1024 - 10);
+      expect(nearLimitFrame.length).toBe(1_048_576 - 20);
 
       activeGate.bindRemoteActor(10, remoteMapConfig, 77);
       const followUpPing = packFrame(
@@ -787,6 +747,116 @@ describe("T-P0-1 ProtocolRegistry full error logging and Logger serialization", 
         message: "rpc boom",
         cause: { message: "root" },
       });
+
+      // 5. F-07(a): Circular plain object & array inside Error.cause and log fields preserve sibling metadata without serializationError
+      const circularObj: Record<string, unknown> = { label: "ctx", count: 9n };
+      circularObj.self = circularObj;
+      const circularArr: unknown[] = ["head"];
+      circularArr.push(circularArr);
+      const errWithCircularCause = new Error("cause-has-cycle", {
+        cause: { obj: circularObj, arr: circularArr },
+      });
+      logger.error("circular-fields", {
+        scene: "map-7",
+        traceId: "trace-circular",
+        error: errWithCircularCause,
+        payload: circularObj,
+      });
+      const circularEntry = capture.logs.at(-1)?.attributes;
+      expect(circularEntry?.serializationError).toBeUndefined();
+      expect(circularEntry?.scene).toBe("map-7");
+      expect(circularEntry?.traceId).toBe("trace-circular");
+      expect(circularEntry?.error).toMatchObject({
+        name: "Error",
+        message: "cause-has-cycle",
+        cause: {
+          obj: { label: "ctx", count: "9", self: "[Circular]" },
+          arr: ["head", "[Circular]"],
+        },
+      });
+      expect(circularEntry?.payload).toEqual({
+        label: "ctx",
+        count: "9",
+        self: "[Circular]",
+      });
+
+      // 6. F-07(b): Shared non-circular DAG references serialize in full on every branch
+      const sharedErr = new Error("shared-timeout");
+      const sharedMeta = { retryable: true, attempt: 2 };
+      const retryAgg = new AggregateError([sharedErr, sharedErr], "retries");
+      logger.error("shared-dag", {
+        error: retryAgg,
+        first: sharedErr,
+        second: sharedErr,
+        metaA: sharedMeta,
+        metaB: sharedMeta,
+      });
+      const dagEntry = capture.logs.at(-1)?.attributes;
+      expect(dagEntry?.error).toMatchObject({
+        name: "AggregateError",
+        message: "retries",
+        errors: [
+          { name: "Error", message: "shared-timeout" },
+          { name: "Error", message: "shared-timeout" },
+        ],
+      });
+      expect(dagEntry?.first).toMatchObject({ name: "Error", message: "shared-timeout" });
+      expect(dagEntry?.second).toMatchObject({ name: "Error", message: "shared-timeout" });
+      expect(dagEntry?.metaA).toEqual({ retryable: true, attempt: 2 });
+      expect(dagEntry?.metaB).toEqual({ retryable: true, attempt: 2 });
+
+      // 7. F-07(c): Plain-object wrappers inside Error.cause cannot reset MAX_ERROR_DEPTH (4)
+      const wrapped4 = new Error("wrapped-4");
+      const wrapped3 = new Error("wrapped-3", { cause: { inner: wrapped4 } });
+      const wrapped2 = new Error("wrapped-2", { cause: { inner: wrapped3 } });
+      const wrapped1 = new Error("wrapped-1", { cause: { inner: wrapped2 } });
+      const wrapped0 = new Error("wrapped-0", { cause: { inner: wrapped1 } });
+      logger.error("wrapped-error-depth", { error: wrapped0 });
+      expect(capture.logs.at(-1)?.attributes.error).toMatchObject({
+        message: "wrapped-0",
+        cause: {
+          inner: {
+            message: "wrapped-1",
+            cause: {
+              inner: {
+                message: "wrapped-2",
+                cause: {
+                  inner: {
+                    message: "wrapped-3",
+                    cause: {
+                      inner: "[Truncated]",
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      // 8. General deep plain-object nesting is bounded by MAX_OBJECT_DEPTH (12) while normal built-ins serialize safely
+      let deep: Record<string, unknown> = { leaf: "ok" };
+      for (let i = 0; i < 15; i += 1) deep = { next: deep };
+      const stamp = new Date("2026-12-04T00:00:00.000Z");
+      logger.error("deep-object-and-builtins", {
+        deep,
+        stamp,
+        bytes: new Uint8Array([1, 2]),
+        normal: { a: { b: { c: 3 } } },
+      });
+      const builtInEntry = capture.logs.at(-1)?.attributes;
+      expect(builtInEntry?.serializationError).toBeUndefined();
+      expect(builtInEntry?.stamp).toBe("2026-12-04T00:00:00.000Z");
+      expect(builtInEntry?.bytes).toEqual({ "0": 1, "1": 2 });
+      expect(builtInEntry?.normal).toEqual({ a: { b: { c: 3 } } });
+      let cursor: unknown = builtInEntry?.deep;
+      let steps = 0;
+      while (cursor && typeof cursor === "object" && "next" in cursor) {
+        cursor = (cursor as { next: unknown }).next;
+        steps += 1;
+      }
+      expect(cursor).toBe("[Truncated]");
+      expect(steps).toBeLessThanOrEqual(12);
     } finally {
       capture.restore();
     }

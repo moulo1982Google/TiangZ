@@ -10,49 +10,7 @@ import { InitializeGameSingletons } from "../../app/core/runtime/Game";
 import { ProcessHost } from "../../app/core/runtime/host";
 import { Singleton, SingletonRegistry } from "../../app/core/runtime/Singleton";
 import { UpdateSystem, type IUpdate } from "../../app/core/runtime/UpdateSystem";
-
-interface CapturedHostLog {
-  level: number;
-  target: string;
-  category: string;
-  message: string;
-  attributes: Record<string, unknown>;
-}
-
-function captureHostLogs(): { logs: CapturedHostLog[]; restore: () => void } {
-  const logs: CapturedHostLog[] = [];
-  const globals = globalThis as typeof globalThis & {
-    __hostLog?: (
-      level: number,
-      target: string,
-      category: string,
-      message: string,
-      attributes: string,
-    ) => void;
-    __hostLogMinLevel?: number;
-  };
-  const prevLog = globals.__hostLog;
-  const prevMin = globals.__hostLogMinLevel;
-  globals.__hostLogMinLevel = 0;
-  globals.__hostLog = (level, target, category, message, attributes) => {
-    logs.push({
-      level,
-      target,
-      category,
-      message,
-      attributes: JSON.parse(attributes) as Record<string, unknown>,
-    });
-  };
-  return {
-    logs,
-    restore: () => {
-      if (prevLog === undefined) delete globals.__hostLog;
-      else globals.__hostLog = prevLog;
-      if (prevMin === undefined) delete globals.__hostLogMinLevel;
-      else globals.__hostLogMinLevel = prevMin;
-    },
-  };
-}
+import { captureHostLogs } from "./helpers/capture_host_logs";
 
 function deferred() {
   let resolve!: () => void;
@@ -259,6 +217,206 @@ describe("T-P1-1 BroadcastHub synchronous throw and callback isolation", () => {
       capture.restore();
     }
   });
+
+  test("F-08(a): multi-Gate PublishEncodedLatest* does not leak unhandledRejection when a later Gate throws synchronously", async () => {
+    const capture = captureHostLogs();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const gate2Blocker = deferred();
+    let gate2BlockUsed = false;
+    const transport: BroadcastTransport = {
+      Send: (audience) => {
+        const route = audience.routes[0]!.route;
+        if (route === "gate-2" && !gate2BlockUsed) {
+          gate2BlockUsed = true;
+          return gate2Blocker.promise;
+        }
+        if (route === "gate-1") {
+          return Promise.reject(new Error("gate-1 async send failure"));
+        }
+        return Promise.resolve();
+      },
+      SendRouteFrames: (frames) => {
+        if (frames[0]?.route === "gate-1") {
+          return Promise.reject(new Error("gate-1 async route frame failure"));
+        }
+        return Promise.resolve();
+      },
+    };
+
+    const hub = new BroadcastHub(transport, {
+      maxLatestPendingBytesPerChannel: 4,
+      maxLatestPendingAgeMs: 10,
+    });
+
+    try {
+      const smallFrame = new Uint8Array([0x10, 0x20, 0x30]);
+
+      // 1. PublishEncodedLatestBatches: gate-1 starts rejecting send, gate-2 exceeds 4-byte cap synchronously.
+      expect(() =>
+        hub.PublishEncodedLatestBatches("map-multi-batches", "Snapshot.Batches", [
+          { audience: { key: "map-multi-batches", routes: [{ route: "gate-1", recipientId: 1 }] }, frame: smallFrame, itemCount: 1 },
+          { audience: { key: "map-multi-batches", routes: [{ route: "gate-2", recipientId: 2 }] }, frame: smallFrame, itemCount: 1 },
+          { audience: { key: "map-multi-batches", routes: [{ route: "gate-2", recipientId: 3 }] }, frame: smallFrame, itemCount: 1 },
+        ]),
+      ).toThrow(/capacity exceeded/);
+
+      // 2. PublishEncodedLatestRouteFrames: gate-1 starts rejecting send, gate-2 exceeds 4-byte cap synchronously.
+      expect(() =>
+        hub.PublishEncodedLatestRouteFrames("map-multi-routes", "Snapshot.Routes", [
+          { route: "gate-1", frame: smallFrame, itemCount: 1 },
+          { route: "gate-2", frame: smallFrame, itemCount: 1 },
+          { route: "gate-2", frame: smallFrame, itemCount: 1 },
+        ]),
+      ).toThrow(/capacity exceeded/);
+
+      // 3. PublishEncodedLatestSnapshot: gate-2 has an aged pending snapshot so gate-2 throws synchronously after gate-1 dispatches a rejecting send.
+      const pBlock = hub.PublishEncodedLatestSnapshot(
+        { key: "map-multi-snap", routes: [{ route: "gate-2", recipientId: 2 }] },
+        "Snapshot.Single",
+        smallFrame,
+        1,
+      );
+      const pQueued = hub.PublishEncodedLatestSnapshot(
+        { key: "map-multi-snap", routes: [{ route: "gate-2", recipientId: 2 }] },
+        "Snapshot.Single",
+        smallFrame,
+        1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(() =>
+        hub.PublishEncodedLatestSnapshot(
+          {
+            key: "map-multi-snap",
+            routes: [
+              { route: "gate-1", recipientId: 1 },
+              { route: "gate-2", recipientId: 2 },
+            ],
+          },
+          "Snapshot.Single",
+          smallFrame,
+          1,
+        ),
+      ).toThrow(/capacity exceeded/);
+
+      gate2Blocker.resolve();
+      await expect(pBlock).resolves.toBeUndefined();
+      await expect(pQueued).resolves.toBeUndefined();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      hub.Dispose();
+      capture.restore();
+    }
+  });
+
+  test("F-08(b): multi-sub-batch sync throw keeps channel inFlight until earlier sends settle before dispatching next snapshot", async () => {
+    const capture = captureHostLogs();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const subBatch0 = deferred();
+    const dispatchedIds: number[] = [];
+    let sendCalls = 0;
+    const transport: BroadcastTransport = {
+      Send: (_audience, frame) => {
+        sendCalls += 1;
+        dispatchedIds.push(frame[2]!);
+        if (sendCalls === 1) return subBatch0.promise;
+        if (sendCalls === 2) throw new Error("sub-batch 1 sync throw");
+        return Promise.resolve();
+      },
+    };
+    const hub = new BroadcastHub(transport);
+
+    try {
+      const p1 = hub.PublishEncodedLatestBatches("map-order", "Snapshot.Order", [
+        { audience: audienceA, frame: new Uint8Array([0x10, 0x20, 1]), itemCount: 1 },
+        { audience: audienceA, frame: new Uint8Array([0x10, 0x20, 2]), itemCount: 1 },
+      ]);
+      // Batch 0 is still in flight; channel MUST remain inFlight and hold p2 until subBatch0 settles.
+      expect(hub.Snapshot().inFlight).toBe(1);
+      const p2 = hub.PublishEncodedLatestBatches("map-order", "Snapshot.Order", [
+        { audience: audienceA, frame: new Uint8Array([0x10, 0x20, 3]), itemCount: 1 },
+      ]);
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      expect(dispatchedIds).toEqual([1, 2]);
+      expect(hub.Snapshot().inFlight).toBe(1);
+
+      // Once subBatch0 settles (even with rejection), p1 fails with the sync error and only then does p2 dispatch.
+      subBatch0.reject(new Error("earlier sub-batch wire failure"));
+      await expect(p1).rejects.toThrow("sub-batch 1 sync throw");
+      await expect(p2).resolves.toBeUndefined();
+      expect(dispatchedIds).toEqual([1, 2, 3]);
+      expect(hub.Snapshot().inFlight).toBe(0);
+      expect(hub.Snapshot().broadcastFailures).toBe(1);
+      expect(hub.Snapshot().broadcastsCompleted).toBe(1);
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      hub.Dispose();
+      capture.restore();
+    }
+  });
+
+  test("F-08(c): Promise.reject() with undefined reason fails callers and increments broadcastFailures in both complete paths", async () => {
+    const capture = captureHostLogs();
+    const reported: Array<{ name: string; error: unknown }> = [];
+    const transport: BroadcastTransport = {
+      Send: () => Promise.reject(undefined),
+    };
+    const hub = new BroadcastHub(transport, {
+      onError: (name, error) => {
+        reported.push({ name, error });
+      },
+    });
+
+    try {
+      let eventRejected = false;
+      let eventReason: unknown = Symbol("unset");
+      try {
+        await hub.Publish(audienceA, EventBroadcast, 99);
+      } catch (error) {
+        eventRejected = true;
+        eventReason = error;
+      }
+      expect(eventRejected).toBe(true);
+      expect(eventReason).toBeUndefined();
+
+      let encodedRejected = false;
+      let encodedReason: unknown = Symbol("unset");
+      try {
+        await hub.PublishEncodedLatestSnapshot(
+          audienceA,
+          "Snapshot.UndefinedReject",
+          new Uint8Array([0x10, 0x20, 0x30]),
+          1,
+        );
+      } catch (error) {
+        encodedRejected = true;
+        encodedReason = error;
+      }
+      expect(encodedRejected).toBe(true);
+      expect(encodedReason).toBeUndefined();
+
+      const snap = hub.Snapshot();
+      expect(snap.broadcastsStarted).toBe(2);
+      expect(snap.broadcastsCompleted).toBe(0);
+      expect(snap.broadcastFailures).toBe(2);
+      expect(reported).toHaveLength(2);
+      expect(reported[0]!.error).toBeUndefined();
+      expect(reported[1]!.error).toBeUndefined();
+    } finally {
+      hub.Dispose();
+      capture.restore();
+    }
+  });
 });
 
 describe("T-P1-3 TransferStagingRegistry, SingletonRegistry, and AddComponent rollback hardening", () => {
@@ -447,8 +605,29 @@ describe("T-P1-6 sync hook Promise rejection containment", () => {
         }),
       ).toThrow("entity transfer commit must be synchronous");
 
-      // 3. TransferStagingRegistry (Prepare, Commit)
-      const staging = new TransferStagingRegistry<{ id: number }>();
+      // F-09: CommitPreparedTransfer rejects async Rollback returning a Promise
+      let doubleFault: unknown;
+      try {
+        CommitPreparedTransfer({
+          Capture: () => 1,
+          Prepare: () => ({ ok: true }),
+          Commit: () => {
+            throw new Error("commit boom before async rollback");
+          },
+          Rollback: () => Promise.reject(new Error("async prepared rollback boom")) as unknown as void,
+        });
+      } catch (error) {
+        doubleFault = error;
+      }
+      expect(doubleFault).toBeInstanceOf(AggregateError);
+      expect((doubleFault as AggregateError).errors.map((e) => (e as Error).message)).toEqual([
+        "commit boom before async rollback",
+        "entity transfer rollback must be synchronous",
+      ]);
+
+      // 3. TransferStagingRegistry (Prepare, Commit, Abort, SweepExpired, Dispose)
+      let now = 1_000;
+      const staging = new TransferStagingRegistry<{ id: number }>(16, () => now);
       expect(() =>
         staging.Prepare(
           "async-prep",
@@ -465,7 +644,60 @@ describe("T-P1-6 sync hook Promise rejection containment", () => {
           () => Promise.reject(new Error("async staged commit boom")),
         ),
       ).toThrow("transfer staging commit must be synchronous");
-      staging.Dispose();
+
+      // F-09: Abort with async rollback rejects synchronously, retains record (rollbackFailed), blocks late Commit/Prepare
+      staging.Prepare(
+        "async-abort",
+        "fp-abort",
+        () => ({ id: 2 }),
+        () => Promise.reject(new Error("async abort rollback boom")) as unknown as void,
+      );
+      expect(() => staging.Abort("async-abort")).toThrow("transfer staging rollback must be synchronous");
+      expect(staging.Stage("async-abort")).toBe("prepared");
+      expect(() => staging.Commit("async-abort", () => "late")).toThrow(/rollback failure/);
+      expect(() =>
+        staging.Prepare("async-abort", "fp-abort", () => ({ id: 20 }), () => undefined),
+      ).toThrow(/rollback failed/);
+
+      // F-09: SweepExpired with async rollback retains failed record, blocks late Commit, sweeps healthy expired record
+      let healthySwept = 0;
+      staging.Prepare(
+        "async-sweep",
+        "fp-sweep",
+        () => ({ id: 3 }),
+        () => Promise.reject(new Error("async sweep rollback boom")) as unknown as void,
+      );
+      staging.Prepare(
+        "healthy-sweep",
+        "fp-healthy",
+        () => ({ id: 4 }),
+        () => {
+          healthySwept += 1;
+        },
+      );
+      now += 60_000;
+      let sweepErr: unknown;
+      try {
+        staging.SweepExpired(30_000, 60_000);
+      } catch (error) {
+        sweepErr = error;
+      }
+      expect(sweepErr).toBeInstanceOf(AggregateError);
+      expect(healthySwept).toBe(1);
+      expect(staging.Stage("healthy-sweep")).toBeUndefined();
+      expect(staging.Stage("async-sweep")).toBe("prepared");
+      expect(() => staging.Commit("async-sweep", () => "late")).toThrow(/rollback failure/);
+
+      // F-09: Dispose with async rollback reports failure and contains rejecting Promise
+      const disposeStaging = new TransferStagingRegistry<{ id: number }>();
+      disposeStaging.Prepare(
+        "async-dispose",
+        "fp-dispose",
+        () => ({ id: 5 }),
+        () => Promise.reject(new Error("async dispose rollback boom")) as unknown as void,
+      );
+      expect(() => disposeStaging.Dispose()).toThrow("failed to abort staged transfer async-dispose");
+      expect(() => staging.Dispose()).toThrow("failed to abort staged transfer");
 
       // 4. GameModuleSystem.configureGameModuleServices
       defineGameModule({
@@ -508,6 +740,14 @@ describe("T-P1-6 sync hook Promise rejection containment", () => {
       const loggedMessages = capture.logs.map((entry) => entry.message);
       expect(loggedMessages).toContain("async update callback continued after rejection");
       expect(loggedMessages).toContain("async entity transfer hook continued after rejection");
+      const rollbackLogs = capture.logs.filter(
+        (entry) =>
+          entry.message === "async entity transfer hook continued after rejection" &&
+          entry.attributes.hook === "Rollback",
+      );
+      expect(rollbackLogs.map((entry) => entry.attributes.transferId)).toEqual(
+        expect.arrayContaining([undefined, "async-abort", "async-sweep", "async-dispose"]),
+      );
       expect(loggedMessages).toContain("async module process configure continued after rejection");
       expect(loggedMessages).toContain("async entity schema migration continued after rejection");
     } finally {
