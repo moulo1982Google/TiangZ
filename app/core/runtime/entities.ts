@@ -464,7 +464,14 @@ export abstract class Entity {
       instance.__awake(...args);
     } catch (error) {
       this.#components.delete(ctor);
-      instance.__dispose();
+      try {
+        instance.__dispose();
+      } catch (disposeError) {
+        throw new AggregateError(
+          [error, disposeError],
+          `component Awake and rollback dispose both failed: ${ctor.name}`,
+        );
+      }
       throw error;
     }
     return instance;

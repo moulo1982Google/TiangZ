@@ -47,6 +47,20 @@ export class SingletonRegistry {
   static DestroyAll(): void {
     const instances = [...this.instances.values()].reverse();
     this.instances.clear();
-    for (const instance of instances) instance.__destroy();
+    const errors: unknown[] = [];
+    for (const instance of instances) {
+      try {
+        instance.__destroy();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(
+        errors,
+        `failed to destroy ${errors.length} singletons`,
+      );
+    }
   }
 }

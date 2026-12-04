@@ -89,16 +89,60 @@ export class Logger {
 
 export const CoreLogger = new Logger("core", { category: "framework" });
 
+const MAX_ERROR_DEPTH = 4;
+const MAX_AGGREGATE_ERRORS = 16;
+
+function serializeErrorNested(value: unknown, seen: WeakSet<object>, depth: number): unknown {
+  if (typeof value === "bigint") return value.toString();
+  if (value instanceof Error) return serializeError(value, seen, depth);
+  if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) return "[Circular]";
+    if (depth >= MAX_ERROR_DEPTH) return "[Truncated]";
+  }
+  return value;
+}
+
+function serializeError(error: Error, seen: WeakSet<object>, depth: number): unknown {
+  if (seen.has(error)) return "[Circular]";
+  if (depth >= MAX_ERROR_DEPTH) return "[Truncated]";
+  seen.add(error);
+  const serialized: Record<string, unknown> = {
+    name: error.name,
+    message: error.message,
+    stack: error.stack,
+  };
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" || typeof code === "number") {
+    serialized.code = code;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause !== undefined) {
+    serialized.cause = serializeErrorNested(cause, seen, depth + 1);
+  }
+  const candidateErrors = (error as { errors?: unknown }).errors;
+  const rawErrors = error instanceof AggregateError
+    ? error.errors
+    : Array.isArray(candidateErrors)
+    ? candidateErrors
+    : undefined;
+  if (rawErrors !== undefined) {
+    serialized.errors = rawErrors
+      .slice(0, MAX_AGGREGATE_ERRORS)
+      .map((item) => serializeErrorNested(item, seen, depth + 1));
+    if (rawErrors.length > MAX_AGGREGATE_ERRORS) {
+      serialized.truncatedErrors = rawErrors.length - MAX_AGGREGATE_ERRORS;
+    }
+  }
+  return serialized;
+}
+
 function serialize(value: unknown): string {
   try {
+    const seenErrors = new WeakSet<object>();
     return JSON.stringify(value, (_key, nested) => {
       if (typeof nested === "bigint") return nested.toString();
       if (nested instanceof Error) {
-        return {
-          name: nested.name,
-          message: nested.message,
-          stack: nested.stack,
-        };
+        return serializeError(nested, seenErrors, 0);
       }
       return nested;
     });

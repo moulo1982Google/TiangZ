@@ -744,20 +744,28 @@ export class BroadcastHub {
     // Event frames are still individually encoded and ordered, but a batch-capable
     // transport can combine same-tick jobs into one physical Gate message.
     // 事件帧仍保持独立编码和顺序语义，但支持批量的Transport可以把同一Tick的作业合并为一条Gate物理消息。
-    const delivery = this.transport.SendMany
-      ? this.transport.SendMany(
-        [{ audience, frame, itemCount: items.length }],
-        descriptor.mode === "latest" ? "latest" : "reliable",
-      )
-      : this.transport.Send(
-        audience,
-        frame,
-        descriptor.mode === "latest" ? "latest" : "reliable",
-      );
+    let delivery: Promise<void>;
+    try {
+      delivery = this.transport.SendMany
+        ? this.transport.SendMany(
+          [{ audience, frame, itemCount: items.length }],
+          descriptor.mode === "latest" ? "latest" : "reliable",
+        )
+        : this.transport.Send(
+          audience,
+          frame,
+          descriptor.mode === "latest" ? "latest" : "reliable",
+        );
+    } catch (error) {
+      this.recordDispatch(monotonicNow() - dispatchStartedAt);
+      this.complete(channel, descriptor, startedAt, deferred, error);
+      return;
+    }
     this.recordDispatch(monotonicNow() - dispatchStartedAt);
-    void delivery
-      .then(() => this.complete(channel, descriptor, startedAt, deferred))
-      .catch((error) => this.complete(channel, descriptor, startedAt, deferred, error));
+    void Promise.resolve(delivery).then(
+      () => this.complete(channel, descriptor, startedAt, deferred),
+      (error) => this.complete(channel, descriptor, startedAt, deferred, error),
+    );
   }
 
   private complete<TItem, TMessage extends IMessage>(
@@ -778,7 +786,7 @@ export class BroadcastHub {
       for (const item of deferred) item.resolve();
     } else {
       this.metrics.broadcastFailures += 1;
-      this.onError(descriptor.name, error);
+      reportBroadcastError(this.onError, descriptor.name, error);
       for (const item of deferred) item.reject(error);
     }
     this.pump(channel, descriptor);
@@ -814,36 +822,51 @@ export class BroadcastHub {
     this.metrics.totalQueueWaitMs += queueWaitMs;
 
     const dispatchStartedAt = monotonicNow();
-    const delivery = job.routeFrames
-      ? this.transport.SendRouteFrames
-        ? this.transport.SendRouteFrames(job.routeFrames, "latest")
-        : Promise.reject(new Error("broadcast transport does not support encoded route frames"))
-      : job.singleBatch
-      ? this.transport.Send(job.singleBatch.audience, job.singleBatch.frame, "latest")
-      : this.transport.SendMany
-      ? this.transport.SendMany(job.batches!, "latest")
-      : job.batches!.length === 1
-      ? this.transport.Send(job.batches![0].audience, job.batches![0].frame, "latest")
-      : Promise.all(
-        job.batches!.map((batch) =>
-          this.transport.Send(batch.audience, batch.frame, "latest")
-        ),
-      ).then(() => undefined);
+    let delivery: Promise<void>;
+    try {
+      if (job.routeFrames) {
+        delivery = this.transport.SendRouteFrames
+          ? this.transport.SendRouteFrames(job.routeFrames, "latest")
+          : Promise.reject(new Error("broadcast transport does not support encoded route frames"));
+      } else if (job.singleBatch) {
+        delivery = this.transport.Send(job.singleBatch.audience, job.singleBatch.frame, "latest");
+      } else if (this.transport.SendMany) {
+        delivery = this.transport.SendMany(job.batches!, "latest");
+      } else if (job.batches!.length === 1) {
+        delivery = this.transport.Send(job.batches![0].audience, job.batches![0].frame, "latest");
+      } else {
+        const sends: Promise<void>[] = [];
+        try {
+          for (const batch of job.batches!) {
+            sends.push(this.transport.Send(batch.audience, batch.frame, "latest"));
+          }
+        } catch (error) {
+          for (const pending of sends) void Promise.resolve(pending).catch(() => {});
+          throw error;
+        }
+        delivery = Promise.all(sends).then(() => undefined);
+      }
+    } catch (error) {
+      this.recordDispatch(monotonicNow() - dispatchStartedAt);
+      this.completeEncodedSnapshot(channel, descriptorName, startedAt, job.deferred, error);
+      return;
+    }
     this.recordDispatch(monotonicNow() - dispatchStartedAt);
-    void delivery
-      .then(() => this.completeEncodedSnapshot(
+    void Promise.resolve(delivery).then(
+      () => this.completeEncodedSnapshot(
         channel,
         descriptorName,
         startedAt,
         job.deferred,
-      ))
-      .catch((error) => this.completeEncodedSnapshot(
+      ),
+      (error) => this.completeEncodedSnapshot(
         channel,
         descriptorName,
         startedAt,
         job.deferred,
         error,
-      ));
+      ),
+    );
   }
 
   private completeEncodedSnapshot(
@@ -864,7 +887,7 @@ export class BroadcastHub {
       for (const item of deferred) item.resolve();
     } else {
       this.metrics.broadcastFailures += 1;
-      this.onError(descriptorName, error);
+      reportBroadcastError(this.onError, descriptorName, error);
       for (const item of deferred) item.reject(error);
     }
     this.pumpEncodedSnapshot(channel, descriptorName);
@@ -931,4 +954,20 @@ function splitAudienceByRoute(audience: BroadcastAudience): BroadcastAudience[] 
 
 function routedChannelKey(audienceKey: string, route: string): string {
   return `${audienceKey}\0route:${route}`;
+}
+
+/** 隔离诊断回调异常，防止阻断队列推进与空频道清理。 / Isolates diagnostic callback throws so they cannot block queue advancement or empty-channel cleanup. */
+function reportBroadcastError(
+  onError: (descriptorName: string, error: unknown) => void,
+  descriptorName: string,
+  error: unknown,
+): void {
+  try {
+    onError(descriptorName, error);
+  } catch (callbackError) {
+    CoreLogger.error("broadcast onError callback failed", {
+      descriptor: descriptorName,
+      error: callbackError,
+    });
+  }
 }

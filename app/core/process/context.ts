@@ -210,14 +210,7 @@ export class SceneCallContext {
         },
       );
     } catch (error) {
-      if (error instanceof RpcError && error.code === SystemErrCode.SceneOverloaded) throw error;
-      const message = error instanceof Error ? error.message : String(error);
-      throw new RpcError(
-        message.includes("[scene-overloaded]")
-          ? SystemErrCode.SceneOverloaded
-          : SystemErrCode.SceneCallFailed,
-        message,
-      );
+      throw mapSceneTransportError(error);
     } finally {
       if (this.latencies) {
         this.latencies.record(
@@ -273,17 +266,6 @@ export class SceneCallContext {
         );
       }
     };
-    const mapError = (error: unknown): RpcError => {
-      // 本地准入已有类型，不能因缺少 Rust 文本前缀而丢失 1011。 / Local admission is typed; missing a Rust text prefix must not erase 1011.
-      if (error instanceof RpcError && error.code === SystemErrCode.SceneOverloaded) return error;
-      const text = error instanceof Error ? error.message : String(error);
-      return new RpcError(
-        text.includes("[scene-overloaded]")
-          ? SystemErrCode.SceneOverloaded
-          : SystemErrCode.SceneCallFailed,
-        text,
-      );
-    };
     try {
       return RunTraceSpan(
         {
@@ -308,7 +290,7 @@ export class SceneCallContext {
               },
               (error) => {
                 finish();
-                throw mapError(error);
+                throw mapSceneTransportError(error);
               },
             );
           }
@@ -317,7 +299,7 @@ export class SceneCallContext {
       );
     } catch (error) {
       finish();
-      throw mapError(error);
+      throw mapSceneTransportError(error);
     }
   }
 
@@ -336,4 +318,27 @@ export class SceneCallContext {
     }
     throw new RpcError(SystemErrCode.SceneOverloaded, "rpcId space is exhausted");
   }
+}
+
+/** 保留本地准入与缺失目标错误码，并在重映射包装时附带原始 cause 供日志排障。 / Preserves local admission and missing-target error codes, attaching the original cause when wrapping remapped errors. */
+function mapSceneTransportError(error: unknown): RpcError {
+  if (
+    error instanceof RpcError &&
+    (error.code === SystemErrCode.SceneOverloaded || error.code === SystemErrCode.SceneNotFound)
+  ) {
+    return error;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  const wrapped = new RpcError(
+    message.includes("[scene-overloaded]")
+      ? SystemErrCode.SceneOverloaded
+      : SystemErrCode.SceneCallFailed,
+    message,
+  );
+  Object.defineProperty(wrapped, "cause", {
+    value: error,
+    configurable: true,
+    writable: true,
+  });
+  return wrapped;
 }

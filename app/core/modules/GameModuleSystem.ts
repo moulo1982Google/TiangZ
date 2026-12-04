@@ -1,4 +1,6 @@
+import { isPromiseLike } from "../async";
 import { HotfixSystem } from "../hotReload/HotfixSystem";
+import { CoreLogger } from "../logging/Logger";
 import type { ProcessConfig } from "../process/types";
 
 type GameModuleModelType = abstract new (...args: any[]) => object;
@@ -94,7 +96,17 @@ export function configureGameModuleServices(config: ProcessConfig): void {
   if (!sealed) throw new Error("module services require a sealed module graph");
   for (const module of registeredModules) {
     const result: unknown = module.processServices?.configure(config);
-    if (result !== undefined) throw new Error(`module process configure must return void synchronously: ${module.identity.id}`);
+    if (result !== undefined) {
+      if (isPromiseLike(result)) {
+        void Promise.resolve(result).catch((error) => {
+          CoreLogger.error("async module process configure continued after rejection", {
+            moduleId: module.identity.id,
+            error,
+          });
+        });
+      }
+      throw new Error(`module process configure must return void synchronously: ${module.identity.id}`);
+    }
   }
 }
 
@@ -105,10 +117,31 @@ export function takeGameModuleMetrics(): Readonly<Record<string, object>> {
   for (const module of registeredModules) {
     const sample = module.processServices?.takeMetrics();
     if (!sample) continue;
-    if (typeof sample !== "object" || "then" in sample || Array.isArray(sample)) throw new Error(`invalid module metric sample: ${module.identity.id}`);
+    if (typeof sample !== "object" || "then" in sample || Array.isArray(sample)) {
+      if (isPromiseLike(sample)) {
+        void Promise.resolve(sample).catch((error) => {
+          CoreLogger.error("async module metric sample continued after rejection", {
+            moduleId: module.identity.id,
+            error,
+          });
+        });
+      }
+      throw new Error(`invalid module metric sample: ${module.identity.id}`);
+    }
     for (const [key, value] of Object.entries(sample)) {
       if (reserved.has(key) || Object.hasOwn(metrics, key)) throw new Error(`duplicate or reserved module metric: ${module.identity.id}:${key}`);
-      if (!value || typeof value !== "object" || "then" in value) throw new Error(`invalid module metric: ${module.identity.id}:${key}`);
+      if (!value || typeof value !== "object" || "then" in value) {
+        if (isPromiseLike(value)) {
+          void Promise.resolve(value).catch((error) => {
+            CoreLogger.error("async module metric value continued after rejection", {
+              moduleId: module.identity.id,
+              key,
+              error,
+            });
+          });
+        }
+        throw new Error(`invalid module metric: ${module.identity.id}:${key}`);
+      }
       metrics[key] = value;
     }
   }

@@ -142,7 +142,15 @@ export class UpdateSystem extends Singleton {
       try {
         const result = invoke(target) as unknown;
         if (isPromiseLike(result)) {
-          throw new Error(`${phase} must be synchronous: ${targetName(target)}`);
+          const component = targetName(target);
+          void Promise.resolve(result).catch((error) => {
+            CoreLogger.error("async update callback continued after rejection", {
+              component,
+              phase,
+              error,
+            });
+          });
+          throw new Error(`${phase} must be synchronous: ${component}`);
         }
         this.updateCount += 1;
       } catch (error) {

@@ -161,6 +161,8 @@ export class ProtocolRegistry {
         msgcode,
         this.bindContext(context, msgcode, rpcId),
         "decode-error",
+        undefined,
+        error,
       );
     }
     if (this.metrics) {
@@ -284,6 +286,7 @@ export class ProtocolRegistry {
         SystemErrCode.DecodeFailed,
         error instanceof Error ? error.message : String(error),
         requestContext,
+        error,
       );
       this.recordOutcome("decode-error", SystemErrCode.DecodeFailed, requestContext);
       return undefined;
@@ -360,6 +363,7 @@ export class ProtocolRegistry {
       code,
       `message handler failed for msgcode ${msgcode}: ${message}`,
       context,
+      error,
     );
     this.recordOutcome("message-handler-failed", code, context);
     if (overloaded) throw error;
@@ -394,7 +398,7 @@ export class ProtocolRegistry {
       error instanceof RpcError ? error.code : SystemErrCode.HandlerFailed;
     const message = error instanceof Error ? error.message : String(error);
     const response = error instanceof RpcError ? error.response : undefined;
-    return this.rpcErrorResponse(route, rpcId, code, message, msgcode, context, undefined, response);
+    return this.rpcErrorResponse(route, rpcId, code, message, msgcode, context, undefined, response, error);
   }
 
   private rpcErrorResponse(
@@ -406,9 +410,10 @@ export class ProtocolRegistry {
     context: ProtocolContext = {},
     outcomeKind?: ProtocolOutcomeKind,
     errorResponse?: Readonly<Record<string, unknown>>,
+    error?: unknown,
   ): Uint8Array {
     if (code < 10000) {
-      this.logSystemError(code, message, context);
+      this.logSystemError(code, message, context, error);
     }
     const response = route.createResponse?.() ?? {};
     if (isRecord(response) && errorResponse) {
@@ -434,9 +439,14 @@ export class ProtocolRegistry {
     code: number,
     message: string,
     context?: ProtocolContext,
+    error?: unknown,
   ): void {
     if (context?.logger) {
-      context.logger.error("protocol error", { errorCode: code, detail: message });
+      context.logger.error("protocol error", {
+        errorCode: code,
+        detail: message,
+        ...(error !== undefined ? { error } : {}),
+      });
       return;
     }
     this.log(`[err ${code}] ${message}`);

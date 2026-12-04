@@ -521,13 +521,32 @@ export abstract class EntryScene extends Scene {
     this.#actorTransferBuffers.delete(connectionId);
     this.#actorTransferMetrics.completed += 1;
     for (const item of buffer.frames) {
-      const result = this.dispatchActorLocationFrame(
-        connectionId,
-        item.frame,
-        item.context,
-        item.rpcDescriptor,
-        item.messageDescriptor,
-      );
+      let result: MaybePromise<Uint8Array | undefined>;
+      try {
+        result = this.dispatchActorLocationFrame(
+          connectionId,
+          item.frame,
+          item.context,
+          item.rpcDescriptor,
+          item.messageDescriptor,
+        );
+      } catch (error) {
+        if (item.resolve) {
+          item.resolve(this.registry.routingErrorResponse(
+            item.frame,
+            error instanceof RpcError ? error.code : SystemErrCode.SceneCallFailed,
+            `queued actor call failed: ${errorText(error)}`,
+            item.context,
+          ));
+        } else {
+          this.registry.reportSystemError(
+            error instanceof RpcError ? error.code : SystemErrCode.SceneCallFailed,
+            `queued actor message failed: ${errorText(error)}`,
+            item.context,
+          );
+        }
+        continue;
+      }
       if (item.resolve) {
         Promise.resolve(result).then(item.resolve, (error) => {
           item.resolve?.(this.registry.routingErrorResponse(
@@ -1075,14 +1094,17 @@ export abstract class EntryScene extends Scene {
         result = this.dispatchMailbox(() => { started = true; acknowledge?.(); return this.processIngress(item); }, release);
       } catch (error) {
         release?.();
-        throw error;
+        if (!started) throw error;
+        processed += 1;
+        this.ctx.logger.error("ordered handler failed", { scene: this.self.name, error });
+        continue;
       }
       processed += 1;
       if (isPromiseLike(result)) {
         let task: Promise<void>;
         task = Promise.resolve(result)
           .catch((error) => {
-            this.ctx.logger.error("ordered handler failed", { error });
+            this.ctx.logger.error("ordered handler failed", { scene: this.self.name, error });
           })
           .finally(() => {
             if (this.#orderedTask === task) this.#orderedTask = undefined;
@@ -1697,12 +1719,25 @@ export abstract class EntryScene extends Scene {
       );
       return;
     }
-    const routedFrame = encodeActorLocationEnvelope({
-      instanceId: target.instanceId,
-      fenceToken: target.fenceToken,
-      frame,
-    });
-    const result = this.ctx.sendFrame(target.scene, routedFrame);
+    let result: MaybePromise<void>;
+    try {
+      const routedFrame = encodeActorLocationEnvelope({
+        instanceId: target.instanceId,
+        fenceToken: target.fenceToken,
+        frame,
+      });
+      result = this.ctx.sendFrame(target.scene, routedFrame);
+    } catch (error) {
+      if (error instanceof RpcError && error.code === SystemErrCode.SceneOverloaded) {
+        throw error;
+      }
+      this.registry.reportSystemError(
+        error instanceof RpcError ? error.code : SystemErrCode.SceneCallFailed,
+        `actor location send failed: ${errorText(error)}`,
+        context,
+      );
+      return undefined;
+    }
     if (!isPromiseLike(result)) return;
     return result.then(
       () => undefined,
@@ -1808,9 +1843,9 @@ export abstract class EntryScene extends Scene {
       const frameCount = group.entries.length;
       try {
         const batch = encodeActorLocationBatchEnvelope(group.entries);
+        const delivery = this.ctx.sendFrame(group.target, batch);
         this.#latestActorLocationMetrics.forwarded += frameCount;
         this.#latestActorLocationMetrics.batches += 1;
-        const delivery = this.ctx.sendFrame(group.target, batch);
         if (isPromiseLike(delivery)) {
           void Promise.resolve(delivery).catch((error) => {
             this.#latestActorLocationMetrics.failedBatches += 1;
@@ -1825,7 +1860,7 @@ export abstract class EntryScene extends Scene {
       } catch (error) {
         this.#latestActorLocationMetrics.failedBatches += 1;
         this.#latestActorLocationMetrics.failedFrames += frameCount;
-        this.ctx.logger.error("latest actor batch encoding failed", {
+        this.ctx.logger.error("latest actor batch forwarding failed", {
           target: group.target.name,
           frameCount,
           error,

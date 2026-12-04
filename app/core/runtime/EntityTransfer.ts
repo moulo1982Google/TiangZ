@@ -1,4 +1,5 @@
 import { isPromiseLike } from "../async";
+import { CoreLogger } from "../logging/Logger";
 
 export interface PreparedTransferOptions<TSnapshot, TTarget> {
   Capture(): TSnapshot;
@@ -21,20 +22,15 @@ export function CommitPreparedTransfer<TSnapshot, TTarget>(
   options: PreparedTransferOptions<TSnapshot, TTarget>,
 ): TTarget {
   const snapshot = options.Capture();
-  if (isPromiseLike(snapshot)) {
-    throw new Error("entity transfer capture must be synchronous");
-  }
+  rejectAsyncTransferHook(snapshot, "entity transfer capture must be synchronous", "Capture");
 
   let target: TTarget | undefined;
   try {
-    target = options.Prepare(snapshot);
-    if (isPromiseLike(target)) {
-      throw new Error("entity transfer prepare must be synchronous");
-    }
+    const prepared = options.Prepare(snapshot);
+    rejectAsyncTransferHook(prepared, "entity transfer prepare must be synchronous", "Prepare");
+    target = prepared;
     const commit = options.Commit(target) as unknown;
-    if (isPromiseLike(commit)) {
-      throw new Error("entity transfer commit must be synchronous");
-    }
+    rejectAsyncTransferHook(commit, "entity transfer commit must be synchronous", "Commit");
     return target;
   } catch (error) {
     if (target === undefined) throw error;
@@ -79,6 +75,7 @@ interface StagedTransfer<TTarget> {
   stage: TransferStage;
   changedAtMs: number;
   result?: unknown;
+  rollbackFailed?: boolean;
 }
 
 /**
@@ -114,6 +111,9 @@ export class TransferStagingRegistry<TTarget> {
       if (existing.stage === "aborted") {
         throw new Error(`transfer is already aborted: ${transferId}`);
       }
+      if (existing.rollbackFailed) {
+        throw new Error(`transfer rollback failed and cannot be reused: ${transferId}`);
+      }
       return {
         stage: existing.stage,
         target: existing.target,
@@ -125,9 +125,12 @@ export class TransferStagingRegistry<TTarget> {
     }
 
     const target = prepare();
-    if (isPromiseLike(target)) {
-      throw new Error("transfer staging prepare must be synchronous");
-    }
+    rejectAsyncTransferHook(
+      target,
+      "transfer staging prepare must be synchronous",
+      "Prepare",
+      transferId,
+    );
     this.records.set(transferId, {
       fingerprint,
       target,
@@ -147,6 +150,9 @@ export class TransferStagingRegistry<TTarget> {
     if (record.stage === "aborted") {
       throw new Error(`cannot commit aborted transfer: ${transferId}`);
     }
+    if (record.rollbackFailed) {
+      throw new Error(`cannot commit transfer after rollback failure: ${transferId}`);
+    }
     if (record.stage === "committed") {
       return {
         target: record.target,
@@ -156,9 +162,12 @@ export class TransferStagingRegistry<TTarget> {
     }
 
     const result = commit(record.target);
-    if (isPromiseLike(result)) {
-      throw new Error("transfer staging commit must be synchronous");
-    }
+    rejectAsyncTransferHook(
+      result,
+      "transfer staging commit must be synchronous",
+      "Commit",
+      transferId,
+    );
     record.result = result;
     record.stage = "committed";
     record.changedAtMs = this.now();
@@ -172,7 +181,13 @@ export class TransferStagingRegistry<TTarget> {
       throw new Error(`cannot abort committed transfer: ${transferId}`);
     }
     if (record.stage === "aborted") return false;
-    record.rollback(record.target);
+    try {
+      record.rollback(record.target);
+      record.rollbackFailed = false;
+    } catch (error) {
+      record.rollbackFailed = true;
+      throw error;
+    }
     record.stage = "aborted";
     record.changedAtMs = this.now();
     return true;
@@ -185,12 +200,29 @@ export class TransferStagingRegistry<TTarget> {
     }
     const now = this.now();
     let removed = 0;
-    for (const [transferId, record] of this.records) {
+    const errors: unknown[] = [];
+    for (const [transferId, record] of [...this.records.entries()]) {
       const ttl = record.stage === "prepared" ? preparedTtlMs : completedTtlMs;
       if (now - record.changedAtMs < ttl) continue;
-      if (record.stage === "prepared") record.rollback(record.target);
+      if (record.stage === "prepared") {
+        try {
+          record.rollback(record.target);
+          record.rollbackFailed = false;
+        } catch (error) {
+          record.rollbackFailed = true;
+          errors.push(error);
+          continue;
+        }
+      }
       this.records.delete(transferId);
       removed += 1;
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(
+        errors,
+        `failed to roll back ${errors.length} expired staged transfers`,
+      );
     }
     return removed;
   }
@@ -261,4 +293,21 @@ export class TransferStagingRegistry<TTarget> {
     if (!record) throw new Error(`transfer is not prepared: ${transferId}`);
     return record;
   }
+}
+
+function rejectAsyncTransferHook(
+  result: unknown,
+  contractError: string,
+  hook: string,
+  transferId?: string,
+): void {
+  if (!isPromiseLike(result)) return;
+  void Promise.resolve(result).catch((error) => {
+    CoreLogger.error("async entity transfer hook continued after rejection", {
+      hook,
+      ...(transferId === undefined ? {} : { transferId }),
+      error,
+    });
+  });
+  throw new Error(contractError);
 }

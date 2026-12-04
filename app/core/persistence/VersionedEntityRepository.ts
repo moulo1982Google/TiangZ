@@ -5,6 +5,8 @@ import {
   type DbProxySnapshotWrite,
   type DbProxyTransactionalRecordWrite,
 } from "@tiangz/dbproxy-sdk";
+import { isPromiseLike } from "../async";
+import { CoreLogger } from "../logging/Logger";
 import { HostDbProxyTransport, IsHostDbProxyAvailable } from "./HostDbProxyTransport";
 
 const SAVE_ATTEMPTS = 3;
@@ -55,9 +57,21 @@ export function MigrateVersionedEntityPayload<TSnapshot, TEntity>(
   for (let current = version; current < codec.schemaVersion; current++) {
     const step = steps.get(current);
     if (!step) throw new Error(`missing entity schema migration: ${codec.schema}@${current}`);
-    result = step.Migrate(result);
-    if (!(result instanceof Uint8Array)) throw new Error("entity schema migration must return Uint8Array synchronously");
-    result = Uint8Array.from(result);
+    const migrated: unknown = step.Migrate(result);
+    if (!(migrated instanceof Uint8Array)) {
+      if (isPromiseLike(migrated)) {
+        void Promise.resolve(migrated).catch((error) => {
+          CoreLogger.error("async entity schema migration continued after rejection", {
+            schema: codec.schema,
+            fromVersion: current,
+            toVersion: current + 1,
+            error,
+          });
+        });
+      }
+      throw new Error("entity schema migration must return Uint8Array synchronously");
+    }
+    result = Uint8Array.from(migrated);
   }
   return result;
 }
