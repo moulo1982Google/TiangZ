@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { isWithinPath as isWithin } from "./module_path_utils.mjs";
 
 const MODULE_FILE = "tiangz.module.json";
 const MODULE_ID = /^[a-z][a-z0-9]*(?:[.-][a-z0-9][a-z0-9-]*)+$/;
@@ -96,7 +97,7 @@ export async function loadGameModuleCatalog({
     moduleForFile(file) {
       const absolute = path.resolve(file);
       return ordered.find((module) =>
-        isWithin(module.root, absolute) || isWithin(module.installedRoot, absolute)
+        isWithin(module.root, absolute, { resolveRealPath: true }) || isWithin(module.installedRoot, absolute)
       );
     },
   };
@@ -849,11 +850,6 @@ async function requireSymlinkFreeSourceTree(root, directory, label) {
       if (details.isDirectory()) await visit(fullPath);
     }
   }
-}
-
-function isWithin(root, target) {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
 function normalizeRelative(value) {

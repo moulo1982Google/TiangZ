@@ -1,10 +1,13 @@
 import ts from "typescript";
 import { isCoreDeclaration } from "./core_type_symbols.mjs";
+import { comparablePath, isWithinPath } from "./module_path_utils.mjs";
 
 // 提前检查命名值导入是否登记到运行时桥。 / Check named value imports against the registered runtime bridge.
 export function verifyModuleBridge(program, module) {
   const checker = program.getTypeChecker();
-  const entry = program.getSourceFile(module.entries.model);
+  const modelEntryKey = comparablePath(module.entries.model, { resolveRealPath: true });
+  const entry = program.getSourceFile(module.entries.model)
+    ?? program.getSourceFiles().find(source => comparablePath(source.fileName, { resolveRealPath: true }) === modelEntryKey);
   if (!entry) return;
   // 仅接受唯一、直接的顶层登记，不把未调用函数或条件分支当作执行结果。 / Do not infer execution from unused functions or conditional registrations.
   const registrations = entry.statements.flatMap(statement => {
@@ -24,7 +27,7 @@ export function verifyModuleBridge(program, module) {
   if (exportsType?.getStringIndexType() || exportsType?.isUnion()) return;
   const registered = new Set(exportsType?.getProperties().map(p => p.name) ?? []);
   for (const source of program.getSourceFiles()) {
-    if (!module.entries.hotfixRoots.some(root => source.fileName.replaceAll("\\", "/").startsWith(root.replaceAll("\\", "/") + "/"))) continue;
+    if (!module.entries.hotfixRoots.some(root => isWithinPath(root, source.fileName, { resolveRealPath: true }))) continue;
     for (const node of source.statements) {
       if (!ts.isImportDeclaration(node) || node.moduleSpecifier.text !== "#tiangz/module" || node.importClause?.isTypeOnly) continue;
       const bindings = node.importClause?.namedBindings;

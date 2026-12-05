@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { execSync } from "node:child_process";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -257,6 +258,86 @@ describe("F-11 module typecheck Hotfix ES #private member rejection", () => {
       ).not.toThrow();
       expect(warnings).toEqual([]);
     } finally {
+      await rm(modulesDir, { recursive: true, force: true });
+    }
+  });
+
+  test("runModuleCompiler still enforces Hotfix rules when project uses a path alias or Windows 8.3 short path", async () => {
+    const { loadGameModuleCatalog, runModuleCompiler } = await loadModuleTools();
+    const { modulesDir, moduleDir } = await createTempModule(
+      [
+        'import { hotfixFor } from "#tiangz/model";',
+        'import { PrivateCheckComponent } from "#tiangz/module";',
+        "",
+        "@hotfixFor(PrivateCheckComponent)",
+        "class PrivateCheckSystem extends PrivateCheckComponent {",
+        "  #secretHelper(): number {",
+        "    return this.count + 1;",
+        "  }",
+        "  override Step(): number {",
+        "    return this.#secretHelper();",
+        "  }",
+        "}",
+        "",
+        "void PrivateCheckSystem;",
+        "export {};",
+        "",
+      ].join("\n"),
+    );
+
+    const aliasParent = await mkdtemp(path.join(os.tmpdir(), "tiangz-hotfix-alias-"));
+    const aliasModuleDir = path.join(aliasParent, "aliased-module");
+    await symlink(moduleDir, aliasModuleDir, process.platform === "win32" ? "junction" : "dir");
+
+    try {
+      const catalog = await loadGameModuleCatalog({
+        projectRoot: repoRoot,
+        modulesDirectory: modulesDir,
+      });
+
+      const candidateProjects = [path.join(aliasModuleDir, "tsconfig.json")];
+      if (process.platform === "win32") {
+        // 复现 GitHub windows-latest 中 os.tmpdir() 返回 RUNNER~1 短路径及盘符大小写差异的场景。 / Reproduce Windows 8.3 short paths (e.g. RUNNER~1) and mixed drive casing.
+        const shortDir = execSync(
+          'for %I in ("%TIANGZ_SHORT_TARGET%") do @echo %~sI',
+          {
+            encoding: "utf8",
+            shell: "cmd.exe",
+            env: { ...process.env, TIANGZ_SHORT_TARGET: moduleDir },
+          },
+        ).trim().replace(/^"|"$/g, "");
+        if (shortDir) {
+          const mixedCaseShortDir = shortDir.replace(/^([A-Za-z]):/, (_, drive: string) =>
+            drive === drive.toUpperCase() ? `${drive.toLowerCase()}:` : `${drive.toUpperCase()}:`,
+          );
+          candidateProjects.push(path.join(mixedCaseShortDir, "tsconfig.json"));
+        }
+      }
+
+      for (const aliasedProject of candidateProjects) {
+        let caught: (Error & { diagnostics?: ModuleDiagnostic[] }) | undefined;
+        try {
+          runModuleCompiler({
+            project: aliasedProject,
+            moduleId: "org.tiangz.test.private-hotfix",
+            root: repoRoot,
+            catalog,
+            modulesOnly: true,
+            json: true,
+          });
+        } catch (error) {
+          caught = error as Error & { diagnostics?: ModuleDiagnostic[] };
+        }
+
+        expect(caught, `expected failure for ${aliasedProject}`).toBeDefined();
+        expect(caught?.message).toContain("runtime contracts failed");
+        const privateDiagnostics = (caught?.diagnostics ?? []).filter(
+          (item) => item.code === "tiangz.hotfix.private-identifier",
+        );
+        expect(privateDiagnostics).toHaveLength(1);
+      }
+    } finally {
+      await rm(aliasParent, { recursive: true, force: true });
       await rm(modulesDir, { recursive: true, force: true });
     }
   });
