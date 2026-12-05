@@ -12,22 +12,176 @@ const strictToolchains =
 const requireGodot = process.env.TIANGZ_REQUIRE_GODOT === "1";
 
 function runChecked(command, args, options = {}) {
-  const { timeoutMs = 120_000, ...spawnOptions } = options;
-  const result = spawnSync(command, args, {
+  const { timeoutMs = 120_000, isolateJobDir, ...spawnOptions } = options;
+  const mergedEnv = {
+    ...process.env,
+    DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1",
+    MSBUILDDISABLENODEREUSE: "1",
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1",
+    DOTNET_NOLOGO: "1",
+    VSCMD_SKIP_SENDTELEMETRY: "1",
+    ...spawnOptions.env,
+  };
+  let spawnCommand = command;
+  let spawnArgs = args;
+  if (isolateJobDir && process.platform === "win32") {
+    // 将 MSVC 编译放在独立 Win32 Job 内执行，命令返回后关闭句柄回收 cl.exe 附带拉起的 vctip，不放宽外层矩阵检查。
+    // Run MSVC compilation inside a scoped Win32 Job so cl.exe telemetry descendants exit when the compile command finishes.
+    const windowsRoot = process.env.SystemRoot ?? process.env.windir;
+    if (!windowsRoot || !path.isAbsolute(windowsRoot)) {
+      throw new Error("SystemRoot is required for scoped Win32 MSVC execution");
+    }
+    const jobScript = path.join(isolateJobDir, "scoped_win32_job.ps1");
+    writeFileSync(
+      jobScript,
+      `param(
+  [Parameter(Mandatory=$true)][string]$Executable,
+  [Parameter(Mandatory=$true)][string]$ArgumentsBase64,
+  [Parameter(Mandatory=$true)][string]$WorkingDirectory,
+  [Parameter(Mandatory=$true)][int]$TimeoutMs
+)
+$ErrorActionPreference = 'Stop'
+$stepArgs = [string[]](ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ArgumentsBase64))))
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class TiangZScopedCompileJob {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct StartupInfo {
+    public uint cb;
+    public string reserved, desktop, title;
+    public uint x, y, xSize, ySize, xChars, yChars, fill, flags;
+    public ushort show, reservedSize;
+    public IntPtr reservedBytes, input, output, error;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ProcessInfo { public IntPtr process, thread; public uint pid, tid; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct BasicLimits {
+    public long processTime, jobTime;
+    public uint flags;
+    public UIntPtr minWorkingSet, maxWorkingSet;
+    public uint activeProcessLimit;
+    public UIntPtr affinity;
+    public uint priority, scheduling;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct IoCounters { public ulong readOps, writeOps, otherOps, readBytes, writeBytes, otherBytes; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ExtendedLimits {
+    public BasicLimits basic;
+    public IoCounters io;
+    public UIntPtr processMemory, jobMemory, peakProcessMemory, peakJobMemory;
+  }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetInformationJobObject(IntPtr job, int kind, IntPtr info, uint size);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateProcessW(string application, StringBuilder command, IntPtr processAttributes,
+      IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string cwd,
+      ref StartupInfo startup, out ProcessInfo process);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool TerminateProcess(IntPtr process, uint exitCode);
+  [DllImport("kernel32.dll")]
+  static extern IntPtr GetStdHandle(int kind);
+  [DllImport("kernel32.dll")]
+  static extern bool CloseHandle(IntPtr handle);
+
+  static string Quote(string value) {
+    var result = new StringBuilder("\\"");
+    int slashes = 0;
+    foreach (char c in value) {
+      if (c == '\\\\') { slashes++; continue; }
+      if (c == '"') { result.Append('\\\\', slashes * 2 + 1); result.Append('"'); }
+      else { result.Append('\\\\', slashes); result.Append(c); }
+      slashes = 0;
+    }
+    result.Append('\\\\', slashes * 2);
+    return result.Append('"').ToString();
+  }
+
+  public static int Run(string executable, string[] arguments, string cwd, uint timeoutMs) {
+    IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+    if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+    ProcessInfo proc = new ProcessInfo();
+    bool assigned = false;
+    try {
+      var limits = new ExtendedLimits();
+      limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+      int size = Marshal.SizeOf(typeof(ExtendedLimits));
+      IntPtr mem = Marshal.AllocHGlobal(size);
+      try {
+        Marshal.StructureToPtr(limits, mem, false);
+        if (!SetInformationJobObject(job, 9, mem, (uint)size))
+          throw new Win32Exception(Marshal.GetLastWin32Error());
+      } finally { Marshal.FreeHGlobal(mem); }
+      var cmd = new StringBuilder(Quote(executable));
+      foreach (string arg in arguments ?? new string[0]) cmd.Append(' ').Append(Quote(arg));
+      var si = new StartupInfo();
+      si.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
+      si.flags = 0x100;
+      si.input = GetStdHandle(-10); si.output = GetStdHandle(-11); si.error = GetStdHandle(-12);
+      if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, true, 0x08000004, IntPtr.Zero, cwd, ref si, out proc))
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+      if (!AssignProcessToJobObject(job, proc.process)) throw new Win32Exception(Marshal.GetLastWin32Error());
+      assigned = true;
+      if (ResumeThread(proc.thread) == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+      uint wait = WaitForSingleObject(proc.process, timeoutMs);
+      if (wait != 0) throw new Win32Exception(wait == 0x102 ? 1460 : Marshal.GetLastWin32Error());
+      uint exitCode;
+      if (!GetExitCodeProcess(proc.process, out exitCode)) throw new Win32Exception(Marshal.GetLastWin32Error());
+      return unchecked((int)exitCode);
+    } finally {
+      if (!assigned && proc.process != IntPtr.Zero) TerminateProcess(proc.process, 1);
+      CloseHandle(job);
+      if (proc.thread != IntPtr.Zero) CloseHandle(proc.thread);
+      if (proc.process != IntPtr.Zero) CloseHandle(proc.process);
+    }
+  }
+}
+'@
+exit [TiangZScopedCompileJob]::Run($Executable, $stepArgs, $WorkingDirectory, [uint32]$TimeoutMs)
+`,
+      "utf8",
+    );
+    spawnCommand = path.join(windowsRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    spawnArgs = [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      jobScript,
+      "-Executable",
+      command,
+      "-ArgumentsBase64",
+      Buffer.from(JSON.stringify(args)).toString("base64"),
+      "-WorkingDirectory",
+      spawnOptions.cwd ?? root,
+      "-TimeoutMs",
+      String(timeoutMs),
+    ];
+  }
+  const result = spawnSync(spawnCommand, spawnArgs, {
     cwd: root,
     encoding: "utf8",
     windowsHide: true,
     timeout: timeoutMs,
     ...spawnOptions,
-    env: {
-      ...process.env,
-      DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1",
-      MSBUILDDISABLENODEREUSE: "1",
-      DOTNET_CLI_TELEMETRY_OPTOUT: "1",
-      DOTNET_NOLOGO: "1",
-      VSCMD_SKIP_SENDTELEMETRY: "1",
-      ...spawnOptions.env,
-    },
+    env: mergedEnv,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -166,7 +320,7 @@ function runCppRegressions(tempDir) {
         sourceFile,
         `/Fe:${exePath}`,
         `/Fo:${path.join(tempDir, "rpc_socket_regressions.obj")}`,
-      ]);
+      ], { isolateJobDir: tempDir });
       compiled = true;
     } else {
       const vcvars = findWindowsVcVars64();
@@ -178,7 +332,7 @@ function runCppRegressions(tempDir) {
           `@echo off\r\nset "VSCMD_SKIP_SENDTELEMETRY=1"\r\ncall "${vcvars}" >nul || exit /b 1\r\nset "VSCMD_ARG_TGT_ARCH="\r\nset "VSCMD_ARG_HOST_ARCH="\r\ncl.exe /nologo /std:c++20 /EHsc /W4 /WX /I "${includeDir}" "${sourceFile}" /Fe:"${exePath}" /Fo:"${objPath}"\r\n`,
           "utf8",
         );
-        runChecked(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", batPath]);
+        runChecked(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", batPath], { isolateJobDir: tempDir });
         compiled = true;
       }
     }

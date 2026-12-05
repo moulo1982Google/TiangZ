@@ -1,4 +1,4 @@
-> 本轮发布：`v0.7.12`（2026-12-04）：模块游戏配置生成器改用 TiangZ 自己的 Luban 插件代码目标 `tiangz-typescript-json`，把 Luban 4.10.2 的 Scriban 单模板输出上限从 1,048,576 提高到 8,388,608 字符（Luban 本体不改，走官方插件机制）；低于旧上限的现有生成物逐字节不变，不需要重新生成、不触发重启；Rust 运行时、协议与 Stable API 不变，需重建宿主。见 [RELEASE-v0.7.12.md](RELEASE-v0.7.12.md)。
+> 本轮发布：`v0.7.13`（2026-12-04）：全仓异常隔离、FFI/KCP 安全与四端客户端 SDK 加固，并新增跨语言 38 项回归套件与静态门禁；`app/core/public-api.lock.json`（212 个导出）与既有协议锁逐字节不变。涉及 Rust 宿主、`app/core` 与 C#/C++/Godot/TS 客户端 SDK，升级后需重建宿主并重新同步客户端 SDK 副本。见 [RELEASE-v0.7.13.md](RELEASE-v0.7.13.md)。
 
 # TiangZ
 [![verify](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml)
@@ -8,7 +8,7 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ?label=license)](LICENSE)
 
-TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.7.12`（2026-12-04 正式版）；上一正式版 `v0.6.5` 于 2026-09-30 发布。
+TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.7.13`（2026-12-04 正式版）；上一正式版 `v0.6.5` 于 2026-09-30 发布。
 
 MMORPG 不再是内置宿主：服务端模块、协议、配置、Native 游戏数据与六个客户端都在同级 TiangZ-Examples。TiangZ-ModuleGame 和 TiangZ-WoW335 显式依赖该 MMORPG 模块；SLG 不需要安装它。
 

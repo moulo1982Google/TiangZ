@@ -69,11 +69,15 @@ assertNativeHostIdentity(metadata, await realpath(root));
 if (process.platform === "win32") {
   const v8 = metadata.packages.find((item) => item.name === "v8");
   if (v8) {
-    const source = await realpath(path.dirname(v8.manifest_path));
+    const rawSource = path.dirname(v8.manifest_path);
+    const source = await realpath(rawSource);
     const link = path.join(targetDirectory, profile, "gn_root");
-    if (path.parse(source).root.toLowerCase() !== path.parse(link).root.toLowerCase()) {
-      // V8跨盘构建需要同盘视图；目录联接不要求Windows符号链接特权。
-      // V8 cross-drive builds need a same-drive view; junctions require no Windows symlink privilege.
+    const rawRoot = path.parse(rawSource).root.toLowerCase();
+    const realRoot = path.parse(source).root.toLowerCase();
+    const linkRoot = path.parse(link).root.toLowerCase();
+    if (rawRoot !== linkRoot || realRoot !== linkRoot) {
+      // Cargo 传入 v8 build.rs 的 CARGO_MANIFEST_DIR 保留原始盘符；若 .cargo 经目录联接跨盘，build.rs 仍会判定跨卷并尝试创建符号链接。
+      // Cargo passes the uncanonicalized manifest root to v8's build.rs, so create gn_root whenever either the raw or real root crosses drives.
       await mkdir(path.dirname(link), { recursive: true });
       let existing;
       try { existing = await realpath(link); } catch (error) { if (error.code !== "ENOENT") throw error; }

@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.7.13 — 2026-12-04（正式版，标签 `v0.7.13`）
+
+相对 0.7.12：全仓异常隔离、Rust/C++ FFI 与 KCP 边界、四端客户端 SDK（TS/C#/C++/Godot）及静态门禁与跨语言回归套件加固。Stable Core API（212 个导出）与既有协议锁保持逐字节不变；宿主与客户端 SDK 源码均有改动，升级后须重建宿主并重新同步客户端 SDK 副本。
+
+### 变更
+
+- **TS 运行时与核心组件隔离（`app/core`）：** `EntryScene` 单向 `actor-location` 帧捕获追加 22 字节信封头超 `MAX_SCENE_FRAME_LEN (1 MiB)` 的同步错误，`drainOrdered` 与转移回放 `finishActorTransfer` 逐帧隔离（保留 `1011` 过载断链）；`ProtocolRegistry` 通过私有参数记录完整 `Error` `cause`/`code` 日志而不改公开签名；`Logger` 改用祖先栈 `Set<object>` 检查循环引用并传 `toJSON(key)`，保留非环共享 DAG 对象输出；`BroadcastHub` 修正无参 `Promise.reject()`、两参 `.then` 防重入、`pump` 循环迭代退栈以及多子批异步等待 `Promise.allSettled`；`EntityTransfer` 强制 `Rollback` 同步并保留 `Dispose()` 失败记录与 `AggregateError`。
+- **Rust 宿主与 C++ FFI（`src/`、`build.rs`）：** `navmesh_shim.cpp` 显式引入 `<exception>`、使用 `noexcept` 无堆分配错误写入与 `extern "C"` `try/catch`，`tz_navmesh_find_path` 改用栈缓冲 `corridor[256]`，`build.rs` 分靶编译第一方 shim 与第三方库并零告警；`ConnectionWriters` / `HttpPendingRequests` 兼容毒化锁恢复；`NativeWorker` 通过单一 `JobGuard` `Drop` 统一结算及 unwind 排空；`KcpSession`、`kcp_client` 超时溢出前置拦截与 `kcp_wire::read_u32/u64` `Option` 边界收紧；`Cargo.toml` 默认禁止未加说明的 `unsafe` 块及 `unsafe_op_in_unsafe_fn`。
+- **四端客户端 SDK（`client_sdk/`）：** TS `NativeTransport.close` 用 `try/finally` 收口未完成连接并在 `RpcSocket` 同步发送抛错时清理 pending 与定时器；C# `RpcSocket` 增加 `ConnectAsync` 单飞防泄漏、`PendingCall` 取消竞态消除、`SendFrameAsync` 拆分连接令牌并在无法关联的损坏帧上停猜改报 `HandlerError`；C++ `RpcSocket` 改用超时快照回调、析构 `noexcept` 隔离与异常回调收口；Godot `proto_reader.gd` 与 `codegen_godot_client_sdk.mjs` 修复负 varint/溢出变长整数与截断校验，失败返回 `error=1004` 并向父级传递 `{}`。
+- **静态门禁、模块编译与回归套件（`tools/`、`tests/`、`.github/workflows/verify.yml`）：** `tsconfig.json` 开启 `isolatedModules`、`noImplicitOverride` 等严格选项；`@hotfixFor` 静态规则与模块编译器禁止 ES `#private` 成员，`runModuleCompiler`/`verifyModuleBridge`/`dependencyDiagnostics`/`game_module_catalog` 修复 Windows 8.3 短路径（如 `RUNNER~1`）与路径别名导致漏检；`build_module_native.mjs` 同时核对 `v8` 原始与真实盘符以兼容 `.cargo` 跨盘目录联接；`client_sdk_native_self_test.mjs` 用局部 Win32 Job 隔离 MSVC 编译以回收 `vctip`；新增 38 项跨语言回归门禁（`npm run test:audit-regressions`，区分真机实跑/静态检查/跳过/失败四态），并将 C#、C++、Godot（Ubuntu CI 装配 headless Godot 4.4）及 `--features kcp` 检查接入 `verify:quick`。
+- **升级影响：** 宿主 `--version` 升至 `0.7.13` 且运行时与 Native/KCP 源码有变更，须重新编译并重启 Process；使用 C#、C++、Godot、TS 客户端 SDK 的下游工程须重新同步 SDK 副本并重建客户端。
+
 ## 0.7.12 — 2026-12-04（正式版，标签 `v0.7.12`）
 
 相对 0.7.11：只改模块游戏配置生成工具，放开 Luban 单模板输出上限。Rust 运行时、协议、Stable API 导出、TypeScript 类型、客户端 SDK 与依赖不变。宿主 `--version` 变为 0.7.12，使用启动器版本核对的工程需重建宿主。
