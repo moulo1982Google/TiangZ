@@ -278,11 +278,14 @@ export class TransferStagingRegistry<TTarget> {
     };
   }
 
-  /** 关闭宿主时回滚全部未提交目标；已提交对象已归业务所有。 / Rolls back every uncommitted target during host shutdown; committed targets already belong to gameplay. */
+  /** 关闭宿主时回滚全部未提交目标；只移除成功条目，回滚失败项保留以备重试且汇总全部异常。 / Rolls back every uncommitted target during host shutdown; deletes only succeeded entries, retains failed rollbacks for retry, and aggregates all errors. */
   Dispose(): void {
-    let firstError: unknown;
-    for (const [transferId, record] of this.records) {
-      if (record.stage !== "prepared") continue;
+    const errors: Error[] = [];
+    for (const [transferId, record] of [...this.records.entries()]) {
+      if (record.stage !== "prepared") {
+        this.records.delete(transferId);
+        continue;
+      }
       try {
         const rollback = record.rollback(record.target) as unknown;
         rejectAsyncTransferHook(
@@ -291,16 +294,25 @@ export class TransferStagingRegistry<TTarget> {
           "Rollback",
           transferId,
         );
+        record.rollbackFailed = false;
         record.stage = "aborted";
+        this.records.delete(transferId);
       } catch (error) {
         record.rollbackFailed = true;
-        firstError ??= new Error(`failed to abort staged transfer ${transferId}`, {
-          cause: error,
-        });
+        errors.push(
+          new Error(`failed to abort staged transfer ${transferId}`, {
+            cause: error,
+          }),
+        );
       }
     }
-    this.records.clear();
-    if (firstError !== undefined) throw firstError;
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(
+        errors,
+        `failed to abort ${errors.length} staged transfers`,
+      );
+    }
   }
 
   private ValidateIdentity(transferId: string, fingerprint: string): void {

@@ -160,7 +160,7 @@ class RpcSocket final {
   void Close() {
     if (closed_.exchange(true)) return;
     connected_.store(false);
-    transport_->Close();
+    CloseTransportSafely();
     RejectAll("RPC socket closed");
     std::scoped_lock lock(queueMutex_);
     inbound_.clear();
@@ -262,7 +262,7 @@ class RpcSocket final {
   void HandleClosed(std::string reason) {
     closed_.store(true);
     connected_.store(false);
-    transport_->Close();
+    CloseTransportSafely();
     RejectAll(reason.empty() ? "transport closed" : reason);
     InvokeErrorHandlerSafely(reason);
   }
@@ -270,13 +270,23 @@ class RpcSocket final {
   void FailAndClose(const std::string& reason) {
     closed_.store(true);
     connected_.store(false);
-    transport_->Close();
+    CloseTransportSafely();
     RejectAll(reason);
     {
       std::scoped_lock lock(queueMutex_);
       inbound_.clear();
     }
     InvokeErrorHandlerSafely(reason);
+  }
+
+  void CloseTransportSafely() noexcept {
+    try {
+      transport_->Close();
+    } catch (const std::exception& error) {
+      InvokeErrorHandlerSafely(error.what());
+    } catch (...) {
+      InvokeErrorHandlerSafely("transport close failed");
+    }
   }
 
   void RejectAll(const std::string& reason) {

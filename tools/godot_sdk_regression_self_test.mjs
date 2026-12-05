@@ -44,34 +44,81 @@ function findGodotBinary() {
   return undefined;
 }
 
+function killProcessTree(pid) {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if (error?.code !== "ESRCH") {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+      }
+    }
+  }
+}
+
 function runProcess(executable, args, cwd = root) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
+    let timedOut = false;
+    let settled = false;
+    let hardCloseTimer;
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (hardCloseTimer) clearTimeout(hardCloseTimer);
+      reject(err);
+    };
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(`subprocess timed out: ${executable}`));
+      timedOut = true;
+      killProcessTree(child.pid);
+      hardCloseTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        finishError(new Error(`subprocess timed out: ${executable}`));
+      }, 5_000);
+      hardCloseTimer.unref?.();
     }, 30_000);
     child.stdout.on("data", (chunk) => { output += chunk; });
     child.stderr.on("data", (chunk) => { output += chunk; });
     child.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
+      finishError(error);
     });
-    child.once("exit", (code) => {
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
-      if (code !== 0) reject(new Error(`subprocess exited with ${code}:\n${output}`));
-      else resolve(output);
+      if (hardCloseTimer) clearTimeout(hardCloseTimer);
+      if (settled) return;
+      settled = true;
+      if (timedOut) {
+        reject(new Error(`subprocess timed out: ${executable}\n${output}`));
+      } else if (code !== 0) {
+        reject(new Error(`subprocess exited with ${signal ?? code}:\n${output}`));
+      } else {
+        resolve(output);
+      }
     });
   });
 }
 
 async function main() {
   const temporary = await mkdtemp(path.join(os.tmpdir(), "tiangz-godot-audit-"));
+  let primaryError;
   try {
   const readerSource = await readFile(path.join(root, "client_sdk", "godot", "proto_reader.gd"), "utf8");
   const hostProtoSource = await readFile(
@@ -181,9 +228,9 @@ message CardEnvelope {
     if (requireGodot) {
       throw new Error("Godot 4 binary not found while TIANGZ_REQUIRE_GODOT=1");
     }
-    console.log("[PASS] T-P0-3 (static): Godot ProtoReader negative/overflow varint & empty-dict guards verified (headless binary not installed)");
-    console.log("[PASS] F-02 (static): Godot decode_error 1004 DecodeFailed corruption contract verified (headless binary not installed)");
-    console.log("[PASS] F-03 (static): Godot _decode_*_from nested corruption propagation verified (headless binary not installed)");
+    console.log("[STATIC] T-P0-3: Godot ProtoReader negative/overflow varint & empty-dict guards verified (Godot 4 binary absent; static assertions only)");
+    console.log("[STATIC] F-02: Godot decode_error 1004 DecodeFailed corruption contract verified (Godot 4 binary absent; static assertions only)");
+    console.log("[STATIC] F-03: Godot _decode_*_from nested corruption propagation verified (Godot 4 binary absent; static assertions only)");
     return;
   }
 
@@ -264,8 +311,19 @@ func _initialize() -> void:
   for (const line of output.split(/\r?\n/)) {
     if (line.startsWith("[PASS] ")) console.log(line);
   }
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
-    await rm(temporary, { recursive: true, force: true });
+    try {
+      await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch (cleanupError) {
+      if (primaryError) {
+        console.error(`[godot-audit] temp cleanup failed after primary error: ${cleanupError.message}`);
+      } else {
+        throw cleanupError;
+      }
+    }
   }
 }
 

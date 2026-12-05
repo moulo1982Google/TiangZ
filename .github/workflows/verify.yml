@@ -22,6 +22,28 @@ jobs:
           toolchain: 1.97.1
           components: rustfmt, clippy
       - run: npm install
+      - name: Cache headless Godot 4 on Ubuntu
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/godot4
+          key: godot-v4.4-stable-linux-x86_64
+      - name: Install headless Godot 4 on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          GODOT_DIR="${{ runner.temp }}/godot4"
+          GODOT_EXE="${GODOT_DIR}/Godot_v4.4-stable_linux.x86_64"
+          if [ ! -x "${GODOT_EXE}" ]; then
+            mkdir -p "${GODOT_DIR}"
+            curl -fsSL --retry 3 "https://github.com/godotengine/godot/releases/download/4.4-stable/Godot_v4.4-stable_linux.x86_64.zip" -o "${GODOT_DIR}/godot.zip"
+            unzip -oq "${GODOT_DIR}/godot.zip" -d "${GODOT_DIR}"
+            rm -f "${GODOT_DIR}/godot.zip"
+            chmod +x "${GODOT_EXE}"
+          fi
+          "${GODOT_EXE}" --version
+          echo "GODOT_BIN=${GODOT_EXE}" >> "${GITHUB_ENV}"
+          echo "TIANGZ_REQUIRE_GODOT=1" >> "${GITHUB_ENV}"
       - name: Rust format check
         run: cargo fmt --all -- --check
       - name: Rust Clippy warnings

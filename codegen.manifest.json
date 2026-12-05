@@ -45,7 +45,7 @@
         "client_sdk/cpp/include/tiangz/client/Binary.h": "ac62a72b24094a272d578d55f81fa831bb85882fddb280eae2c1f66ee94d6048",
         "client_sdk/cpp/include/tiangz/client/Frame.h": "03f62486b1e6354abb82b2525addb9233575138ef34dbab2670e05f39a930733",
         "client_sdk/cpp/include/tiangz/client/Protocol.h": "4c88cf0b3f4c1f52ed5422f632ac131313f75ea18fdbc6387a17188647f20b68",
-        "client_sdk/cpp/include/tiangz/client/RpcSocket.h": "9496339096ee3735a8f83fd283958f4f21342e3a8df9020107c4cd16a099beb9",
+        "client_sdk/cpp/include/tiangz/client/RpcSocket.h": "4d741d9e20ba25810192507de568b7a2e9fa8315d0f46af6949946a3b4c0f12c",
         "client_sdk/cpp/include/tiangz/client/Transport.h": "ac823789d8631148072661481712d3db0fd0efc62d0203ed22fe33259639d9b4",
         "codegen.config.json": "d2fd836964c11fc89753933d7e57b1ec87603c29ca9bd3cff31dc8f3d40bbc06",
         "tools/codegen_cpp_client_sdk.mjs": "56f785970b9b7144ac9aefa3b0ca7b509b675c1d531d5ae5010f0e457b9043d8",

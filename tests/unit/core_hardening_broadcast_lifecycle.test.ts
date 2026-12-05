@@ -50,7 +50,7 @@ afterEach(() => {
 });
 
 describe("T-P1-1 BroadcastHub synchronous throw and callback isolation", () => {
-  test("pump isolates synchronous Send throws, uses two-arg then, isolates throwing onError, and advances remaining queue", async () => {
+  test("T-P1-1: pump isolates synchronous Send throws, uses two-arg then, isolates throwing onError, and advances remaining queue", async () => {
     const capture = captureHostLogs();
     const sent: number[] = [];
     const gate1 = deferred();
@@ -112,7 +112,7 @@ describe("T-P1-1 BroadcastHub synchronous throw and callback isolation", () => {
     }
   });
 
-  test("pumpEncodedSnapshot isolates sync throws (including multi-batch mid-loop) and throwing onError", async () => {
+  test("T-P1-1: pumpEncodedSnapshot isolates sync throws (including multi-batch mid-loop) and throwing onError", async () => {
     const capture = captureHostLogs();
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
@@ -176,7 +176,7 @@ describe("T-P1-1 BroadcastHub synchronous throw and callback isolation", () => {
     }
   });
 
-  test("SendMany and SendRouteFrames synchronous throws settle cleanly without wedging channel", async () => {
+  test("T-P1-1: SendMany and SendRouteFrames synchronous throws settle cleanly without wedging channel", async () => {
     const capture = captureHostLogs();
     let routeCalls = 0;
     let manyCalls = 0;
@@ -464,10 +464,47 @@ describe("T-P1-1 BroadcastHub synchronous throw and callback isolation", () => {
       capture.restore();
     }
   });
+
+  test("T-P1-1: pump handles deep synchronous throw queue iteratively without stack overflow", async () => {
+    const capture = captureHostLogs();
+    const firstGate = deferred();
+    let callIndex = 0;
+    const transport: BroadcastTransport = {
+      Send: () => {
+        callIndex += 1;
+        if (callIndex === 1) return firstGate.promise;
+        throw new Error(`sync boom #${callIndex}`);
+      },
+    };
+    const hub = new BroadcastHub(transport, { maxEventQueuePerChannel: 10_000 });
+
+    try {
+      const first = hub.Publish(audienceA, EventBroadcast, 0);
+      const queued: Array<Promise<void>> = [];
+      const deepCount = 5_000;
+      for (let idx = 1; idx <= deepCount; idx += 1) {
+        queued.push(hub.Publish(audienceA, EventBroadcast, idx));
+      }
+
+      firstGate.resolve();
+      await expect(first).resolves.toBeUndefined();
+      const settled = await Promise.allSettled(queued);
+      expect(settled.every((item) => item.status === "rejected")).toBe(true);
+
+      const snapshot = hub.Snapshot();
+      expect(snapshot.inFlight).toBe(0);
+      expect(snapshot.pendingItems).toBe(0);
+      expect(snapshot.broadcastsCompleted).toBe(1);
+      expect(snapshot.broadcastFailures).toBe(deepCount);
+    } finally {
+      hub.Dispose();
+      capture.restore();
+    }
+  });
 });
 
 describe("T-P1-3 TransferStagingRegistry, SingletonRegistry, and AddComponent rollback hardening", () => {
-  test("TransferStagingRegistry.SweepExpired retains failed rollback record, rejects late Commit/Prepare, sweeps healthy records, and allows recovery", () => {
+  test("T-P1-3: TransferStagingRegistry.SweepExpired retains failed rollback record, rejects late Commit/Prepare, sweeps healthy records, and allows recovery", () => {
     let now = 1_000;
     const staging = new TransferStagingRegistry<{ id: string }>(8, () => now);
     let failRollbackA = true;
@@ -525,7 +562,7 @@ describe("T-P1-3 TransferStagingRegistry, SingletonRegistry, and AddComponent ro
     staging.Dispose();
   });
 
-  test("SingletonRegistry.DestroyAll destroys every remaining singleton in reverse order and aggregates errors", () => {
+  test("T-P1-3: SingletonRegistry.DestroyAll destroys every remaining singleton in reverse order and aggregates errors", () => {
     const destroyed: string[] = [];
     class FirstSingleton extends Singleton {
       protected override OnDestroy(): void {
@@ -571,7 +608,7 @@ describe("T-P1-3 TransferStagingRegistry, SingletonRegistry, and AddComponent ro
     expect(destroyed).toEqual(["second", "first"]);
   });
 
-  test("Entity.AddComponent throws AggregateError preserving Awake root cause when rollback dispose also throws", () => {
+  test("T-P1-3: Entity.AddComponent throws AggregateError preserving Awake root cause when rollback dispose also throws", () => {
     class TestScene extends Scene {}
     class DoubleFaultComponent extends Component {
       protected override Awake(): void {
@@ -744,7 +781,7 @@ describe("T-P1-6 / F-09 sync hook and async rollback Promise rejection containme
         () => Promise.reject(new Error("async dispose rollback boom")) as unknown as void,
       );
       expect(() => disposeStaging.Dispose()).toThrow("failed to abort staged transfer async-dispose");
-      expect(() => staging.Dispose()).toThrow("failed to abort staged transfer");
+      expect(() => staging.Dispose()).toThrow("failed to abort 2 staged transfers");
 
       // 4. GameModuleSystem.configureGameModuleServices
       defineGameModule({
@@ -802,5 +839,56 @@ describe("T-P1-6 / F-09 sync hook and async rollback Promise rejection containme
       SingletonRegistry.DestroyAll();
       capture.restore();
     }
+  });
+
+  test("F-09 / P2-1: TransferStagingRegistry.Dispose retains failed records and aggregates multiple errors", () => {
+    const staging = new TransferStagingRegistry<{ id: number }>();
+    let failFirst = true;
+    let failSecond = true;
+    let okCount = 0;
+
+    staging.Prepare("d-ok", "fp-ok", () => ({ id: 1 }), () => {
+      okCount += 1;
+    });
+    staging.Prepare("d-fail-1", "fp-1", () => ({ id: 2 }), () => {
+      if (failFirst) throw new Error("dispose failure 1");
+    });
+    staging.Prepare("d-fail-2", "fp-2", () => ({ id: 3 }), () => {
+      if (failSecond) throw new Error("dispose failure 2");
+    });
+
+    let err1: unknown;
+    try {
+      staging.Dispose();
+    } catch (error) {
+      err1 = error;
+    }
+    expect(err1).toBeInstanceOf(AggregateError);
+    const agg = err1 as AggregateError;
+    expect(agg.errors).toHaveLength(2);
+    expect((agg.errors[0] as Error).message).toContain("d-fail-1");
+    expect(((agg.errors[0] as Error).cause as Error).message).toBe("dispose failure 1");
+    expect((agg.errors[1] as Error).message).toContain("d-fail-2");
+    expect(((agg.errors[1] as Error).cause as Error).message).toBe("dispose failure 2");
+
+    // Succeeded record was removed and won't roll back again; failed records remain for retry and block late Commit.
+    expect(okCount).toBe(1);
+    expect(staging.Stage("d-ok")).toBeUndefined();
+    expect(staging.Stage("d-fail-1")).toBe("prepared");
+    expect(staging.Stage("d-fail-2")).toBe("prepared");
+    expect(staging.Snapshot().total).toBe(2);
+    expect(() => staging.Commit("d-fail-1", () => "late")).toThrow(/rollback failure/);
+
+    // Recover d-fail-1 while d-fail-2 still fails: throws single error for d-fail-2, total becomes 1.
+    failFirst = false;
+    expect(() => staging.Dispose()).toThrow("failed to abort staged transfer d-fail-2");
+    expect(okCount).toBe(1);
+    expect(staging.Stage("d-fail-1")).toBeUndefined();
+    expect(staging.Snapshot().total).toBe(1);
+
+    // Recover d-fail-2: final Dispose cleans everything cleanly.
+    failSecond = false;
+    staging.Dispose();
+    expect(staging.Snapshot().total).toBe(0);
   });
 });

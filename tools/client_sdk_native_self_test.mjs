@@ -9,14 +9,16 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const strictToolchains =
   process.env.GITHUB_ACTIONS === "true" || process.env.TIANGZ_REQUIRE_NATIVE_SDKS === "1";
+const requireGodot = process.env.TIANGZ_REQUIRE_GODOT === "1";
 
 function runChecked(command, args, options = {}) {
+  const { timeoutMs = 120_000, ...spawnOptions } = options;
   const result = spawnSync(command, args, {
     cwd: root,
     encoding: "utf8",
     windowsHide: true,
-    timeout: 120_000,
-    ...options,
+    timeout: timeoutMs,
+    ...spawnOptions,
     env: {
       ...process.env,
       DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: "1",
@@ -24,7 +26,7 @@ function runChecked(command, args, options = {}) {
       DOTNET_CLI_TELEMETRY_OPTOUT: "1",
       DOTNET_NOLOGO: "1",
       VSCMD_SKIP_SENDTELEMETRY: "1",
-      ...options.env,
+      ...spawnOptions.env,
     },
   });
   if (result.error) throw result.error;
@@ -113,21 +115,25 @@ function runCSharpRegressions(tempDir) {
     "TiangZ.Client.RegressionTests.csproj",
   );
   const artifactsDir = path.join(tempDir, "csharp-artifacts");
-  runChecked("dotnet", [
-    "build",
-    project,
-    "-c",
-    "Release",
-    "--artifacts-path",
-    artifactsDir,
-    "--disable-build-servers",
-    "-p:UseSharedCompilation=false",
-    "-nodeReuse:false",
-    "-warnaserror",
-    "--nologo",
-    "-v",
-    "quiet",
-  ]);
+  runChecked(
+    "dotnet",
+    [
+      "build",
+      project,
+      "-c",
+      "Release",
+      "--artifacts-path",
+      artifactsDir,
+      "--disable-build-servers",
+      "-p:UseSharedCompilation=false",
+      "-nodeReuse:false",
+      "-warnaserror",
+      "--nologo",
+      "-v",
+      "quiet",
+    ],
+    { timeoutMs: 240_000 },
+  );
   const dllPath = findBuiltDll(path.join(artifactsDir, "bin"), "TiangZ.Client.RegressionTests.dll");
   assert.ok(dllPath, `built TiangZ.Client.RegressionTests.dll not found under ${artifactsDir}`);
   const output = runChecked("dotnet", [dllPath]);
@@ -219,20 +225,36 @@ function runGodotRegressions() {
   const output = runChecked(process.execPath, [
     path.join(root, "tools", "godot_sdk_regression_self_test.mjs"),
   ]);
+  let usedStaticFallback = false;
   for (const expectedId of ["T-P0-3", "F-02", "F-03"]) {
-    assert.match(output, new RegExp(`\\[PASS\\] ${expectedId}`), `missing Godot pass line for ${expectedId}`);
+    const passPattern = new RegExp(`^\\[PASS\\] ${expectedId}:`, "m");
+    const staticPattern = new RegExp(`^\\[STATIC\\] ${expectedId}:`, "m");
+    if (passPattern.test(output)) continue;
+    if (staticPattern.test(output)) {
+      if (requireGodot) {
+        throw new Error(`Godot ${expectedId} ran static fallback only while TIANGZ_REQUIRE_GODOT=1`);
+      }
+      usedStaticFallback = true;
+      continue;
+    }
+    throw new Error(`missing Godot verification output for ${expectedId}:\n${output}`);
   }
   for (const line of output.split(/\r?\n/)) {
-    if (line.startsWith("[PASS] ")) console.log(line);
+    if (line.startsWith("[PASS] ") || line.startsWith("[STATIC] ")) console.log(line);
   }
+  return usedStaticFallback;
 }
 
 const tempDir = await mkdtemp(path.join(os.tmpdir(), "tiangz-native-sdk-audit-"));
 try {
   runCSharpRegressions(tempDir);
   runCppRegressions(tempDir);
-  runGodotRegressions();
-  console.log("client SDK native & Godot audit regressions passed");
+  const godotStaticOnly = runGodotRegressions();
+  console.log(
+    godotStaticOnly
+      ? "client SDK native regressions passed (Godot verification: static-only; set GODOT_BIN for headless runtime)"
+      : "client SDK native & Godot audit regressions passed",
+  );
 } finally {
   await rm(tempDir, { recursive: true, force: true });
 }

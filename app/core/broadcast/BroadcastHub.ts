@@ -719,88 +719,100 @@ export class BroadcastHub {
     channel: Channel,
     descriptor: BroadcastDescriptor<TItem, TMessage>,
   ): void {
-    if (channel.inFlight || this.disposed) return;
-
-    let audience: BroadcastAudience;
-    let items: readonly TItem[];
-    let tick: number;
-    let queuedAt: number;
-    let deferred: readonly Deferred[];
-    let prebuiltFrame: Uint8Array | undefined;
-    if (descriptor.mode === "latest") {
-      const job = channel.latest as LatestJob<TItem> | undefined;
-      if (!job || job.items.size === 0) return;
-      channel.latest = undefined;
-      audience = job.audience;
-      items = [...job.items.values()];
-      tick = job.tick;
-      queuedAt = job.queuedAt;
-      deferred = job.deferred;
-      prebuiltFrame = job.prebuiltFrame;
-      this.pendingItemCount -= items.length;
-    } else {
-      const job = channel.eventQueue.shift() as EventJob<TItem> | undefined;
-      if (!job) return;
-      audience = job.audience;
-      items = job.items;
-      tick = job.tick;
-      queuedAt = job.queuedAt;
-      deferred = [job.deferred];
-      prebuiltFrame = job.prebuiltFrame;
-      this.pendingItemCount -= items.length;
-    }
-
-    const startedAt = monotonicNow();
-    const queueWaitMs = Math.max(0, startedAt - queuedAt);
-    channel.inFlight = true;
-    channel.inFlightItems = items.length;
-    this.metrics.broadcastsStarted += 1;
-    this.metrics.sentItems += items.length;
-    this.metrics.maxInFlightItems = Math.max(
-      this.metrics.maxInFlightItems,
-      items.length,
-    );
-    this.metrics.lastQueueWaitMs = queueWaitMs;
-    this.metrics.maxQueueWaitMs = Math.max(this.metrics.maxQueueWaitMs, queueWaitMs);
-    this.metrics.totalQueueWaitMs += queueWaitMs;
-
-    let frame = prebuiltFrame;
-    if (!frame) {
-      try {
-        const message = descriptor.makeMessage(items, tick);
-        frame = packFrame(descriptor.message.msgcode, descriptor.message.codec.encode(message));
-      } catch (error) {
-        this.complete(channel, descriptor, startedAt, deferred, false, error);
-        return;
+    // 同步编码或发送抛错时在本循环内迭代推进，避免 deep queue 触发 complete -> pump 递归爆栈。
+    // Iterate synchronously inside this loop on synchronous encode/send throws to prevent recursive stack overflow on deep queues.
+    while (!channel.inFlight && !this.disposed) {
+      let audience: BroadcastAudience;
+      let items: readonly TItem[];
+      let tick: number;
+      let queuedAt: number;
+      let deferred: readonly Deferred[];
+      let prebuiltFrame: Uint8Array | undefined;
+      if (descriptor.mode === "latest") {
+        const job = channel.latest as LatestJob<TItem> | undefined;
+        if (!job || job.items.size === 0) break;
+        channel.latest = undefined;
+        audience = job.audience;
+        items = [...job.items.values()];
+        tick = job.tick;
+        queuedAt = job.queuedAt;
+        deferred = job.deferred;
+        prebuiltFrame = job.prebuiltFrame;
+        this.pendingItemCount -= items.length;
+      } else {
+        const job = channel.eventQueue.shift() as EventJob<TItem> | undefined;
+        if (!job) break;
+        audience = job.audience;
+        items = job.items;
+        tick = job.tick;
+        queuedAt = job.queuedAt;
+        deferred = [job.deferred];
+        prebuiltFrame = job.prebuiltFrame;
+        this.pendingItemCount -= items.length;
       }
-    }
 
-    const dispatchStartedAt = monotonicNow();
-    // Event frames are still individually encoded and ordered, but a batch-capable
-    // transport can combine same-tick jobs into one physical Gate message.
-    // 事件帧仍保持独立编码和顺序语义，但支持批量的Transport可以把同一Tick的作业合并为一条Gate物理消息。
-    let delivery: Promise<void>;
-    try {
-      delivery = this.transport.SendMany
-        ? this.transport.SendMany(
-          [{ audience, frame, itemCount: items.length }],
-          descriptor.mode === "latest" ? "latest" : "reliable",
-        )
-        : this.transport.Send(
-          audience,
-          frame,
-          descriptor.mode === "latest" ? "latest" : "reliable",
-        );
-    } catch (error) {
+      const startedAt = monotonicNow();
+      const queueWaitMs = Math.max(0, startedAt - queuedAt);
+      channel.inFlight = true;
+      channel.inFlightItems = items.length;
+      this.metrics.broadcastsStarted += 1;
+      this.metrics.sentItems += items.length;
+      this.metrics.maxInFlightItems = Math.max(
+        this.metrics.maxInFlightItems,
+        items.length,
+      );
+      this.metrics.lastQueueWaitMs = queueWaitMs;
+      this.metrics.maxQueueWaitMs = Math.max(this.metrics.maxQueueWaitMs, queueWaitMs);
+      this.metrics.totalQueueWaitMs += queueWaitMs;
+
+      let frame = prebuiltFrame;
+      if (!frame) {
+        try {
+          const message = descriptor.makeMessage(items, tick);
+          frame = packFrame(descriptor.message.msgcode, descriptor.message.codec.encode(message));
+        } catch (error) {
+          this.complete(channel, descriptor, startedAt, deferred, false, error, false);
+          continue;
+        }
+      }
+
+      const dispatchStartedAt = monotonicNow();
+      // Event frames are still individually encoded and ordered, but a batch-capable
+      // transport can combine same-tick jobs into one physical Gate message.
+      // 事件帧仍保持独立编码和顺序语义，但支持批量的Transport可以把同一Tick的作业合并为一条Gate物理消息。
+      let delivery: Promise<void>;
+      try {
+        delivery = this.transport.SendMany
+          ? this.transport.SendMany(
+            [{ audience, frame, itemCount: items.length }],
+            descriptor.mode === "latest" ? "latest" : "reliable",
+          )
+          : this.transport.Send(
+            audience,
+            frame,
+            descriptor.mode === "latest" ? "latest" : "reliable",
+          );
+      } catch (error) {
+        this.recordDispatch(monotonicNow() - dispatchStartedAt);
+        this.complete(channel, descriptor, startedAt, deferred, false, error, false);
+        continue;
+      }
       this.recordDispatch(monotonicNow() - dispatchStartedAt);
-      this.complete(channel, descriptor, startedAt, deferred, false, error);
+      void Promise.resolve(delivery).then(
+        () => this.complete(channel, descriptor, startedAt, deferred, true),
+        (error) => this.complete(channel, descriptor, startedAt, deferred, false, error),
+      );
       return;
     }
-    this.recordDispatch(monotonicNow() - dispatchStartedAt);
-    void Promise.resolve(delivery).then(
-      () => this.complete(channel, descriptor, startedAt, deferred, true),
-      (error) => this.complete(channel, descriptor, startedAt, deferred, false, error),
-    );
+
+    if (
+      !channel.inFlight &&
+      !channel.latest &&
+      !channel.encodedLatest &&
+      channel.eventQueue.length === 0
+    ) {
+      this.channels.delete(channel.key);
+    }
   }
 
   private complete<TItem, TMessage extends IMessage>(
@@ -810,6 +822,7 @@ export class BroadcastHub {
     deferred: readonly Deferred[],
     succeeded: boolean,
     error?: unknown,
+    continuePump = true,
   ): void {
     const durationMs = Math.max(0, monotonicNow() - startedAt);
     this.metrics.lastDurationMs = durationMs;
@@ -825,14 +838,8 @@ export class BroadcastHub {
       reportBroadcastError(this.onError, descriptor.name, error);
       for (const item of deferred) item.reject(error);
     }
-    this.pump(channel, descriptor);
-    if (
-      !channel.inFlight &&
-      !channel.latest &&
-      !channel.encodedLatest &&
-      channel.eventQueue.length === 0
-    ) {
-      this.channels.delete(channel.key);
+    if (continuePump) {
+      this.pump(channel, descriptor);
     }
   }
 

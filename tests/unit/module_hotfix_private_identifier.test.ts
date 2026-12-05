@@ -141,7 +141,7 @@ async function createTempModule(hotfixSource: string): Promise<{
 }
 
 describe("F-11 module typecheck Hotfix ES #private member rejection", () => {
-  test("runModuleCompiler rejects @hotfixFor #helper() and private accessors without duplicating instance-state errors", async () => {
+  test("F-11: runModuleCompiler rejects @hotfixFor #helper() and private accessors without duplicating instance-state errors", async () => {
     const { loadGameModuleCatalog, runModuleCompiler } = await loadModuleTools();
     const { modulesDir, projectFile } = await createTempModule(
       [
@@ -211,7 +211,7 @@ describe("F-11 module typecheck Hotfix ES #private member rejection", () => {
     }
   });
 
-  test("runModuleCompiler allows #private members on non-Hotfix helper classes inside a module", async () => {
+  test("F-11: runModuleCompiler allows #private members on non-Hotfix helper classes inside a module", async () => {
     const { loadGameModuleCatalog, runModuleCompiler } = await loadModuleTools();
     const { modulesDir, projectFile } = await createTempModule(
       [

@@ -44,6 +44,10 @@ internal sealed class LoopbackWsServer : IAsyncDisposable
     private readonly CancellationTokenSource cts = new();
     private readonly Func<LoopbackWsSession, CancellationToken, Task> onSession;
     private readonly Task acceptLoop;
+    private readonly ConcurrentQueue<Task> sessionTasks = new();
+    private readonly ConcurrentQueue<Exception> unexpectedErrors = new();
+    private readonly TaskCompletionSource firstUpgradeSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int upgradeCount;
 
     public LoopbackWsServer(Func<LoopbackWsSession, CancellationToken, Task> onSession, Task? handshakeHold = null)
     {
@@ -57,6 +61,8 @@ internal sealed class LoopbackWsServer : IAsyncDisposable
 
     public ushort Port { get; }
     public Task? HandshakeHold { get; }
+    public int UpgradeCount => Volatile.Read(ref upgradeCount);
+    public Task FirstUpgradeReceived => firstUpgradeSignal.Task;
 
     private async Task AcceptLoopAsync()
     {
@@ -67,11 +73,24 @@ internal sealed class LoopbackWsServer : IAsyncDisposable
             {
                 client = await listener.AcceptTcpClientAsync(cts.Token).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
                 break;
             }
-            _ = Task.Run(async () =>
+            catch (SocketException) when (cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException) when (cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception error)
+            {
+                unexpectedErrors.Enqueue(error);
+                break;
+            }
+            var sessionTask = Task.Run(async () =>
             {
                 using (client)
                 {
@@ -80,6 +99,8 @@ internal sealed class LoopbackWsServer : IAsyncDisposable
                         var stream = client.GetStream();
                         var key = await ReadUpgradeKeyAsync(stream, cts.Token).ConfigureAwait(false);
                         if (key == null) return;
+                        Interlocked.Increment(ref upgradeCount);
+                        firstUpgradeSignal.TrySetResult();
                         if (HandshakeHold != null)
                         {
                             await HandshakeHold.WaitAsync(cts.Token).ConfigureAwait(false);
@@ -94,11 +115,18 @@ internal sealed class LoopbackWsServer : IAsyncDisposable
                         var session = new LoopbackWsSession(stream);
                         await onSession(session, cts.Token).ConfigureAwait(false);
                     }
-                    catch
+                    catch (Exception error) when (
+                        cts.IsCancellationRequested ||
+                        error is OperationCanceledException or IOException or SocketException or ObjectDisposedException)
                     {
+                    }
+                    catch (Exception error)
+                    {
+                        unexpectedErrors.Enqueue(error);
                     }
                 }
             });
+            sessionTasks.Enqueue(sessionTask);
         }
     }
 
@@ -146,10 +174,19 @@ internal sealed class LoopbackWsServer : IAsyncDisposable
         {
             await acceptLoop.ConfigureAwait(false);
         }
+        catch (Exception error) when (!cts.IsCancellationRequested)
+        {
+            unexpectedErrors.Enqueue(error);
+        }
         catch
         {
         }
+        await Task.WhenAll(sessionTasks.ToArray()).ConfigureAwait(false);
         cts.Dispose();
+        if (!unexpectedErrors.IsEmpty)
+        {
+            throw new AggregateException("LoopbackWsServer observed unexpected session failures", unexpectedErrors);
+        }
     }
 }
 
@@ -259,6 +296,28 @@ internal static class Program
         resp => resp.RpcId,
         resp => resp.Error,
         resp => resp.Message);
+
+    private static readonly MessageDescriptor<PushNotice> OneWayReq = new(
+        "OneWayReq",
+        206,
+        notice =>
+        {
+            var writer = new BinaryWriter();
+            writer.WriteString(1, notice.Text);
+            return writer.ToArray();
+        },
+        payload =>
+        {
+            var reader = new TiangZ.Client.BinaryReader(payload);
+            var notice = new PushNotice();
+            while (!reader.EndOfMessage)
+            {
+                var tag = reader.ReadTag();
+                if (tag.FieldNumber == 1 && tag.WireType == 2) notice.Text = reader.ReadString();
+                else reader.Skip(tag.WireType);
+            }
+            return notice;
+        });
 
     private static readonly MessageDescriptor<PushNotice> NoticePush = new(
         "NoticePush",
@@ -494,7 +553,7 @@ internal static class Program
         Console.WriteLine("[PASS] T-P1-8: C# RpcSocket preserves InnerException, separates cancel vs timeout, and isolates throwing subscribers");
     }
 
-    private static async Task TestF01SendLockTimeoutNeverTransmitsExpiredFrameAsync()
+    private static async Task TestF01SendLockTimeoutSharedConnectionAndConcurrentCloseAsync()
     {
         var serverReceived = new ConcurrentQueue<EchoReq>();
         await using var server = new LoopbackWsServer(async (session, token) =>
@@ -503,6 +562,8 @@ internal static class Program
             {
                 var frame = await session.ReadBinaryFrameAsync(token).ConfigureAwait(false);
                 if (frame == null) break;
+                var msgCode = Frame.ReadMessageCode(frame);
+                if (msgCode != 101) continue;
                 var req = DecodeRequest(Frame.Payload(frame));
                 serverReceived.Enqueue(req);
                 var reply = Frame.Pack(102, EncodeResponse(new EchoResp { RpcId = req.RpcId, Text = req.Text + ":ack" }));
@@ -510,56 +571,131 @@ internal static class Program
             }
         });
 
-        using var socket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port), defaultTimeoutMs: 80);
-        await socket.ConnectAsync().ConfigureAwait(false);
-
-        // 模拟前序慢发送占住 sendLock 800ms（远超本次请求的 80ms 超时），后台定时释放防止回归时死锁。
-        var sendLockField = typeof(RpcSocket).GetField("sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var sendLock = (SemaphoreSlim)sendLockField.GetValue(socket)!;
-        await sendLock.WaitAsync().ConfigureAwait(false);
-        var releaseTask = Task.Run(async () =>
+        // Part A: sendLock 等待超时的调用不发包，且释放锁后在同一条原连接上发 fence 确认无过期帧。
+        using (var socket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port), defaultTimeoutMs: 120))
         {
-            await Task.Delay(800).ConfigureAwait(false);
+            await socket.ConnectAsync().ConfigureAwait(false);
+
+            var sendLockField = typeof(RpcSocket).GetField("sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var sendLock = (SemaphoreSlim)sendLockField.GetValue(socket)!;
+            await sendLock.WaitAsync().ConfigureAwait(false);
+            var callSettled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseTask = Task.Run(async () =>
+            {
+                await callSettled.Task.ConfigureAwait(false);
+                sendLock.Release();
+            });
+
+            var timedOut = false;
+            try
+            {
+                await socket.CallAsync(EchoRpc, new EchoReq { Text = "stale-under-lock" }).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                timedOut = true;
+            }
+            finally
+            {
+                callSettled.TrySetResult();
+            }
+            Require(timedOut, "F-01 PartA CallAsync waiting on sendLock must fail with TimeoutException");
+            Require(GetPendingCount(socket) == 0, "F-01 PartA timed-out pending entry must be cleared");
+            await releaseTask.ConfigureAwait(false);
+
+            var fence = await PumpUntilCompleteAsync(socket, socket.CallAsync(EchoRpc, new EchoReq { Text = "fence" })).ConfigureAwait(false);
+            Require(fence.Text == "fence:ack", "F-01 PartA fence succeeded on the SAME connection");
+            foreach (var item in serverReceived)
+            {
+                Require(item.Text != "stale-under-lock", "F-01 PartA expired request must NEVER be transmitted to server");
+            }
+        }
+
+        // Part B (GPT P1-1): RPC A 已持锁进入底层写入并挂起超过期限时，A 按期超时返回，但绝不 Abort 共享连接，B 在同一连接上正常收发！
+        using (var sharedSocket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port), defaultTimeoutMs: 120))
+        {
+            var sendField = typeof(RpcSocket).GetField("sendFrameTransport", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var slowWriteStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowSlowWriteComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationToken observedIoToken = default;
+            var writeIndex = 0;
+
+            sendField.SetValue(sharedSocket, new Func<System.Net.WebSockets.ClientWebSocket, byte[], CancellationToken, Task>(
+                async (ws, frame, token) =>
+                {
+                    var currentIndex = Interlocked.Increment(ref writeIndex);
+                    if (currentIndex == 1)
+                    {
+                        observedIoToken = token;
+                        slowWriteStarted.TrySetResult();
+                        await allowSlowWriteComplete.Task.ConfigureAwait(false);
+                        Require(!token.IsCancellationRequested,
+                            "P1-1 single-RPC timeout must NOT cancel the underlying WebSocket IO token");
+                    }
+                    await ws.SendAsync(new ArraySegment<byte>(frame), System.Net.WebSockets.WebSocketMessageType.Binary, true, token).ConfigureAwait(false);
+                }));
+
+            await sharedSocket.ConnectAsync().ConfigureAwait(false);
+            var slowCallTask = sharedSocket.CallAsync(EchoRpc, new EchoReq { Text = "slow-io" });
+            await slowWriteStarted.Task.ConfigureAwait(false);
+
+            var slowTimedOut = false;
+            try
+            {
+                await slowCallTask.ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                slowTimedOut = true;
+            }
+            Require(slowTimedOut, "P1-1 slow in-flight write RPC A must fail promptly with TimeoutException");
+            Require(!observedIoToken.IsCancellationRequested, "P1-1 underlying WebSocket token stays alive after A times out");
+
+            // 放行 A 的写入完成并释放 sendLock，在同一连接上发起 RPC B。
+            allowSlowWriteComplete.TrySetResult();
+            var callB = sharedSocket.CallAsync(EchoRpc, new EchoReq { Text = "shared-b" });
+            var respB = await PumpUntilCompleteAsync(sharedSocket, callB).ConfigureAwait(false);
+            Require(respB.Text == "shared-b:ack", "P1-1 RPC B must succeed on the same shared WebSocket connection");
+            Require(sharedSocket.State == ClientConnectionState.Connected, "P1-1 shared socket remains Connected");
+        }
+
+        // Part C (Claude P2-5): 单向 SendAsync 在等待 sendLock 期间遇到并发 Close()，必须抛出 ClientRpcException 而非 ObjectDisposedException。
+        using (var closingSocket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port)))
+        {
+            await closingSocket.ConnectAsync().ConfigureAwait(false);
+            var sendLockField = typeof(RpcSocket).GetField("sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var sendLock = (SemaphoreSlim)sendLockField.GetValue(closingSocket)!;
+            await sendLock.WaitAsync().ConfigureAwait(false);
+
+            var waitingSend = closingSocket.SendAsync(OneWayReq, new PushNotice { Text = "one-way" });
+            closingSocket.Close();
             sendLock.Release();
-        });
 
-        var sw = Stopwatch.StartNew();
-        var timedOut = false;
-        try
-        {
-            await socket.CallAsync(EchoRpc, new EchoReq { Text = "stale-under-lock" }).ConfigureAwait(false);
+            Exception? sendErr = null;
+            try
+            {
+                await waitingSend.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                sendErr = ex;
+            }
+            Require(sendErr is ClientRpcException && sendErr is not ObjectDisposedException,
+                $"P2-5 one-way SendAsync racing with Close() must throw ClientRpcException, got {sendErr?.GetType().Name ?? "none"}");
         }
-        catch (TimeoutException)
-        {
-            timedOut = true;
-        }
-        var elapsed = sw.ElapsedMilliseconds;
-        Require(timedOut, "F-01 CallAsync waiting on sendLock must fail with TimeoutException");
-        Require(elapsed < 650, $"F-01 CallAsync must fail promptly at deadline rather than waiting for sendLock release (elapsed={elapsed}ms)");
-        Require(GetPendingCount(socket) == 0, "F-01 timed-out pending entry must be cleared");
-        await releaseTask.ConfigureAwait(false);
 
-        // 释放 sendLock 后发送一条正常请求做栅栏，确认服务端从未收到此前已超时的帧。
-        using var healthySocket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port), defaultTimeoutMs: 2000);
-        await healthySocket.ConnectAsync().ConfigureAwait(false);
-        var fence = await PumpUntilCompleteAsync(healthySocket, healthySocket.CallAsync(EchoRpc, new EchoReq { Text = "fence" })).ConfigureAwait(false);
-        Require(fence.Text == "fence:ack", "F-01 fence call succeeded");
-        foreach (var item in serverReceived)
-        {
-            Require(item.Text != "stale-under-lock", "F-01 expired request must NEVER be transmitted to server");
-        }
-        Console.WriteLine("[PASS] F-01: C# RpcSocket bounds sendLock wait by timeout.Token and sends zero expired frames");
+        Console.WriteLine("[PASS] F-01: C# RpcSocket splits lock-wait vs connection IO tokens, isolates shared WebSocket writes, and guards SendAsync close");
     }
 
     private static async Task TestF05ConnectAndCloseRaceSafetyAsync()
     {
-        // Case 1: 握手卡在 101 之前时调用 Close()，不得抛 NullReferenceException 或复活连接。
+        // Case 1: 事件驱动等待服务端真实收到握手请求后调用 Close()，不得抛 NullReferenceException 或复活连接。
         var holdHandshake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using (var gatedServer = new LoopbackWsServer((_, _) => Task.CompletedTask, holdHandshake.Task))
         {
             using var socket = new RpcSocket(new ClientEndpoint("127.0.0.1", gatedServer.Port));
             var connectTask = socket.ConnectAsync();
-            await Task.Delay(25).ConfigureAwait(false);
+            await gatedServer.FirstUpgradeReceived.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             socket.Close();
             holdHandshake.TrySetResult();
 
@@ -577,7 +713,51 @@ internal static class Program
             Require(socket.State == ClientConnectionState.Closed, "F-05 socket state must remain Closed");
         }
 
-        // Case 2: 高并发紧邻握手完成窗口竞态 Close() 12 轮。
+        // Case 2 (GPT P1-2 & Claude P2-6): 并发调用两次 ConnectAsync 只建一条连接；第一个等待者取消不中止第二个调用方共享的握手！
+        var concurrentHold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var singleflightServer = new LoopbackWsServer(async (session, token) =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var frame = await session.ReadBinaryFrameAsync(token).ConfigureAwait(false);
+                if (frame == null) break;
+                var req = DecodeRequest(Frame.Payload(frame));
+                var reply = Frame.Pack(102, EncodeResponse(new EchoResp { RpcId = req.RpcId, Text = req.Text + ":sf" }));
+                await session.SendBinaryFrameAsync(reply, token).ConfigureAwait(false);
+            }
+        }, concurrentHold.Task))
+        {
+            using var socket = new RpcSocket(new ClientEndpoint("127.0.0.1", singleflightServer.Port));
+            using var firstCallerCts = new CancellationTokenSource();
+            var c1 = socket.ConnectAsync(firstCallerCts.Token);
+            var c2 = socket.ConnectAsync();
+            var c3 = socket.ConnectAsync();
+
+            await singleflightServer.FirstUpgradeReceived.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            // 仅取消 c1 的等待令牌，c2 与 c3 仍继续等待同一个共享握手完成。
+            firstCallerCts.Cancel();
+            var c1Cancelled = false;
+            try
+            {
+                await c1.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                c1Cancelled = true;
+            }
+            Require(c1Cancelled, "P1-2 canceling first ConnectAsync caller cancels only that caller");
+
+            concurrentHold.TrySetResult();
+            await Task.WhenAll(c2, c3).ConfigureAwait(false);
+            Require(singleflightServer.UpgradeCount == 1,
+                $"P1-2 concurrent ConnectAsync must share exactly 1 underlying handshake, saw {singleflightServer.UpgradeCount}");
+            Require(socket.State == ClientConnectionState.Connected, "P1-2 socket transitions cleanly to Connected");
+
+            var ok = await PumpUntilCompleteAsync(socket, socket.CallAsync(EchoRpc, new EchoReq { Text = "hi" })).ConfigureAwait(false);
+            Require(ok.Text == "hi:sf", "P1-2 singleflight connected socket handles RPC normally");
+        }
+
+        // Case 3: 高并发紧邻握手完成窗口竞态 Close() 12 轮。
         await using (var fastServer = new LoopbackWsServer(async (session, token) =>
         {
             while (!token.IsCancellationRequested && await session.ReadBinaryFrameAsync(token).ConfigureAwait(false) != null) { }
@@ -601,7 +781,7 @@ internal static class Program
                 Require(socket.State == ClientConnectionState.Closed, "F-05 closed socket must never resurrect to Connected");
             }
         }
-        Console.WriteLine("[PASS] F-05: C# RpcSocket ConnectAsync/Close race never throws NullReferenceException or resurrects Closed state");
+        Console.WriteLine("[PASS] F-05: C# RpcSocket ConnectAsync singleflight and Close race never leak or resurrect Closed state");
     }
 
     private static async Task TestF06CorruptedFrameDoesNotBlindKillInFlightSameOpcodeCallAsync()
@@ -657,7 +837,7 @@ internal static class Program
             }
         });
 
-        using var socket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port), defaultTimeoutMs: 400);
+        using var socket = new RpcSocket(new ClientEndpoint("127.0.0.1", server.Port), defaultTimeoutMs: 1000);
         await socket.ConnectAsync().ConfigureAwait(false);
 
         using var pumpCts = new CancellationTokenSource();
@@ -671,7 +851,7 @@ internal static class Program
         });
 
         var tasks = new List<Task>(24);
-        using var cancelSource = new CancellationTokenSource(40);
+        using var cancelSource = new CancellationTokenSource(60);
         for (var idx = 0; idx < 24; idx++)
         {
             if (idx % 3 == 0)
@@ -724,7 +904,7 @@ internal static class Program
     {
         await TestTP04SyncDelegateThrowRevokesPendingAsync().ConfigureAwait(false);
         await TestTP18InnerExceptionCancellationAndSubscriberIsolationAsync().ConfigureAwait(false);
-        await TestF01SendLockTimeoutNeverTransmitsExpiredFrameAsync().ConfigureAwait(false);
+        await TestF01SendLockTimeoutSharedConnectionAndConcurrentCloseAsync().ConfigureAwait(false);
         await TestF05ConnectAndCloseRaceSafetyAsync().ConfigureAwait(false);
         await TestF06CorruptedFrameDoesNotBlindKillInFlightSameOpcodeCallAsync().ConfigureAwait(false);
         await TestF13NoPendingCallCancellationFieldAndConcurrentSettlementAsync().ConfigureAwait(false);

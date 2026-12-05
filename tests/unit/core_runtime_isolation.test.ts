@@ -264,7 +264,7 @@ describe("T-P0-2 EntryScene runtime isolation", () => {
     }
   });
 
-  test("dispatchActorLocationFrame preserves synchronous 1011 SceneOverloaded to close external client connection", async () => {
+  test("T-P0-2: dispatchActorLocationFrame preserves synchronous 1011 SceneOverloaded to close external client connection", async () => {
     const gateConfig: SceneConfig = {
       name: "gate-ovl",
       sceneType: "Batch1IsolationGate",
@@ -308,7 +308,7 @@ describe("T-P0-2 EntryScene runtime isolation", () => {
     }
   });
 
-  test("drainOrdered logs and continues draining subsequent frames after a synchronous throw once started, while respecting frame budget", async () => {
+  test("T-P0-2: drainOrdered logs and continues draining subsequent frames after a synchronous throw once started, while respecting frame budget", async () => {
     const capture = captureHostLogs();
     const gateConfig: SceneConfig = {
       name: "gate-drain",
@@ -356,7 +356,7 @@ describe("T-P0-2 EntryScene runtime isolation", () => {
     }
   });
 
-  test("flushLatestActorLocationFrames does not increment forwarded/batches when synchronous sendFrame throws", async () => {
+  test("T-P0-2: flushLatestActorLocationFrames does not increment forwarded/batches when synchronous sendFrame throws", async () => {
     const capture = captureHostLogs();
     const gateConfig: SceneConfig = {
       name: "gate-latest",
@@ -411,7 +411,7 @@ describe("T-P0-2 EntryScene runtime isolation", () => {
 });
 
 describe("T-P1-2 finishActorTransfer per-item isolation", () => {
-  test("a synchronous throw on one queued transfer frame settles it and still drains remaining frames in order", async () => {
+  test("T-P1-2: a synchronous throw on one queued transfer frame settles it and still drains remaining frames in order", async () => {
     const capture = captureHostLogs();
     const gateConfig: SceneConfig = {
       name: "gate-xfer",
@@ -480,7 +480,7 @@ describe("T-P1-2 finishActorTransfer per-item isolation", () => {
 });
 
 describe("T-P1-4 SceneCallContext error code preservation and cause chaining", () => {
-  test("preserves SceneNotFound (1008) and SceneOverloaded (1011) and attaches cause when wrapping other errors", async () => {
+  test("T-P1-4: preserves SceneNotFound (1008) and SceneOverloaded (1011) and attaches cause when wrapping other errors", async () => {
     const selfScene: SceneConfig = {
       name: "caller",
       sceneType: "Caller",
@@ -561,7 +561,7 @@ describe("T-P1-4 SceneCallContext error code preservation and cause chaining", (
 });
 
 describe("T-P0-1 ProtocolRegistry full error logging and Logger serialization", () => {
-  test("ProtocolRegistry preserves wire response.message while logging full Error object on system/decode/one-way failures", async () => {
+  test("T-P0-1: ProtocolRegistry preserves wire response.message while logging full Error object on system/decode/one-way failures", async () => {
     const capture = captureHostLogs();
     try {
       const registry = new ProtocolRegistry();
@@ -857,6 +857,77 @@ describe("T-P0-1 ProtocolRegistry full error logging and Logger serialization", 
       }
       expect(cursor).toBe("[Truncated]");
       expect(steps).toBeLessThanOrEqual(12);
+    } finally {
+      capture.restore();
+    }
+  });
+
+  test("F-07 / P2-2: Logger passes property key to toJSON(key) and traverses objects whose toJSON returns this", () => {
+    const capture = captureHostLogs();
+    try {
+      const logger = new Logger("test:logger-tojson", { category: "framework" });
+
+      const selfReturning = {
+        value: 7,
+        nested: { count: 9n },
+        toJSON() {
+          return this;
+        },
+      };
+      const keyObserver = {
+        tag: {
+          toJSON(key: string) {
+            return { receivedKey: key };
+          },
+        },
+        items: [
+          {
+            toJSON(key: string) {
+              return `idx:${key}`;
+            },
+          },
+        ],
+      };
+      const cyclicSelfReturning: Record<string, unknown> = {
+        label: "loop",
+        toJSON() {
+          return this;
+        },
+      };
+      cyclicSelfReturning.self = cyclicSelfReturning;
+
+      logger.error("tojson-semantics", {
+        selfReturning,
+        keyObserver,
+        cyclicSelfReturning,
+        error: new Error("cause-tojson", {
+          cause: {
+            toJSON(key: string) {
+              return { causeKey: key };
+            },
+          },
+        }),
+      });
+
+      const entry = capture.logs.at(-1)?.attributes;
+      expect(entry?.serializationError).toBeUndefined();
+      // Matches standard JSON.stringify(selfReturning): fields preserved without false "[Circular]".
+      expect(entry?.selfReturning).toEqual({
+        value: 7,
+        nested: { count: "9" },
+      });
+      expect(entry?.keyObserver).toEqual({
+        tag: { receivedKey: "tag" },
+        items: ["idx:0"],
+      });
+      expect(entry?.cyclicSelfReturning).toEqual({
+        label: "loop",
+        self: "[Circular]",
+      });
+      expect(entry?.error).toMatchObject({
+        message: "cause-tojson",
+        cause: { causeKey: "cause" },
+      });
     } finally {
       capture.restore();
     }

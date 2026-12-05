@@ -92,6 +92,7 @@ constexpr RpcDescriptor<EchoRequest, EchoResponse, EchoCodec, EchoCodec> kEchoRp
 class MockTransport final : public IClientTransport {
  public:
   std::function<bool(const Bytes&)> onSend = [](const Bytes&) { return true; };
+  std::function<void()> onClose = []() {};
 
   void SetCallbacks(TransportCallbacks callbacks) override { callbacks_ = std::move(callbacks); }
 
@@ -102,7 +103,10 @@ class MockTransport final : public IClientTransport {
 
   bool Send(const Bytes& frame) override { return onSend(frame); }
 
-  void Close() override { connected_ = false; }
+  void Close() override {
+    connected_ = false;
+    onClose();
+  }
 
   [[nodiscard]] bool IsConnected() const override { return connected_; }
 
@@ -285,7 +289,61 @@ void TestF04ExpireReentrancyAndNoexceptDestructorIsolation() {
   }
   Require(dtorNotified == 3, "F-04b ~RpcSocket() notified all 3 pending calls despite throwing callbacks");
   Require(errorHandlerSeen == 2, "F-04b throwing reject callbacks forwarded to errorHandler safely");
-  std::printf("[PASS] F-04: C++ RpcSocket ExpireRequests reentrancy and ~RpcSocket() noexcept callback isolation verified\n");
+
+  // Part C (GPT P1-3): transport_->Close() 抛异常时，显式 Close() 与 ~RpcSocket() 均不能跳过 RejectAll。
+  {
+    auto raw = std::make_unique<MockTransport>();
+    raw->onClose = []() { throw std::runtime_error("adapter close fault"); };
+    RpcSocket socket(std::move(raw));
+    std::vector<std::string> errorNotices;
+    int rejectedCount = 0;
+    socket.SetErrorHandler([&errorNotices](std::string msg) { errorNotices.push_back(std::move(msg)); });
+    socket.Connect();
+    socket.Update();
+
+    socket.Call(
+        kEchoRpc,
+        EchoRequest{std::nullopt, "p1-3-explicit-1"},
+        [](EchoResponse) {},
+        [&rejectedCount](const std::string&) { ++rejectedCount; });
+    socket.Call(
+        kEchoRpc,
+        EchoRequest{std::nullopt, "p1-3-explicit-2"},
+        [](EchoResponse) {},
+        [&rejectedCount](const std::string&) { ++rejectedCount; });
+
+    socket.Close();
+    socket.Close();
+    Require(rejectedCount == 2, "P1-3 explicit Close() must still reject all pending RPCs when transport Close throws");
+    Require(errorNotices.size() == 1U && errorNotices[0] == "adapter close fault",
+            "P1-3 adapter close exception must be reported once to errorHandler");
+  }
+
+  {
+    int dtorRejected = 0;
+    {
+      auto raw = std::make_unique<MockTransport>();
+      raw->onClose = []() { throw 99; };
+      RpcSocket socket(std::move(raw));
+      socket.SetErrorHandler([](std::string) { throw std::runtime_error("errorHandler boom"); });
+      socket.Connect();
+      socket.Update();
+
+      socket.Call(
+          kEchoRpc,
+          EchoRequest{std::nullopt, "p1-3-dtor-1"},
+          [](EchoResponse) {},
+          [&dtorRejected](const std::string&) { ++dtorRejected; });
+      socket.Call(
+          kEchoRpc,
+          EchoRequest{std::nullopt, "p1-3-dtor-2"},
+          [](EchoResponse) {},
+          [&dtorRejected](const std::string&) { ++dtorRejected; });
+    }
+    Require(dtorRejected == 2, "P1-3 ~RpcSocket() noexcept must settle all pending RPCs even when adapter Close and errorHandler throw");
+  }
+
+  std::printf("[PASS] F-04: C++ RpcSocket ExpireRequests reentrancy, Close transport fault recovery, and ~RpcSocket() noexcept isolation verified\n");
 }
 
 }  // namespace

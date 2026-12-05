@@ -112,6 +112,7 @@ function normalizeLogValue(
   ancestors: Set<object>,
   errorDepth: number,
   objectDepth: number,
+  key = "",
 ): unknown {
   if (typeof value === "bigint") return value.toString();
   if (value === null || typeof value !== "object") return value;
@@ -129,24 +130,32 @@ function normalizeLogValue(
 
   if (isPassthroughObject(value)) return value;
 
-  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+  const candidateToJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof candidateToJson === "function") {
     if (objectDepth >= MAX_OBJECT_DEPTH) return "[Truncated]";
     ancestors.add(value);
+    let jsonValue: unknown;
+    let shouldRecurseTransformed = false;
     try {
-      const jsonValue = (value as { toJSON: () => unknown }).toJSON();
-      if (jsonValue === value) return "[Circular]";
-      return normalizeLogValue(jsonValue, ancestors, errorDepth, objectDepth + 1);
+      jsonValue = (candidateToJson as (key: string) => unknown).call(value, key);
+      if (jsonValue !== value) {
+        shouldRecurseTransformed = true;
+        return normalizeLogValue(jsonValue, ancestors, errorDepth, objectDepth + 1, key);
+      }
     } finally {
       ancestors.delete(value);
     }
+    // toJSON 返回自身时按标准 JSON.stringify 语义回退到自有属性枚举，而非误判为循环引用。
+    // When toJSON returns `this`, fall through to own-property traversal matching JSON.stringify instead of flagging `[Circular]`.
+    void shouldRecurseTransformed;
   }
 
   if (Array.isArray(value)) {
     if (objectDepth >= MAX_OBJECT_DEPTH) return "[Truncated]";
     ancestors.add(value);
     try {
-      return value.map((item) =>
-        normalizeLogValue(item, ancestors, errorDepth, objectDepth + 1),
+      return value.map((item, index) =>
+        normalizeLogValue(item, ancestors, errorDepth, objectDepth + 1, String(index)),
       );
     } finally {
       ancestors.delete(value);
@@ -157,12 +166,13 @@ function normalizeLogValue(
   ancestors.add(value);
   try {
     const normalized: Record<string, unknown> = {};
-    for (const key of Object.keys(value)) {
-      normalized[key] = normalizeLogValue(
-        (value as Record<string, unknown>)[key],
+    for (const propKey of Object.keys(value)) {
+      normalized[propKey] = normalizeLogValue(
+        (value as Record<string, unknown>)[propKey],
         ancestors,
         errorDepth,
         objectDepth + 1,
+        propKey,
       );
     }
     return normalized;
@@ -188,7 +198,7 @@ function serializeError(
   }
   const cause = (error as { cause?: unknown }).cause;
   if (cause !== undefined) {
-    serialized.cause = normalizeLogValue(cause, ancestors, errorDepth + 1, objectDepth);
+    serialized.cause = normalizeLogValue(cause, ancestors, errorDepth + 1, objectDepth, "cause");
   }
   const candidateErrors = (error as { errors?: unknown }).errors;
   const rawErrors = error instanceof AggregateError
@@ -204,7 +214,7 @@ function serializeError(
       try {
         serialized.errors = rawErrors
           .slice(0, MAX_AGGREGATE_ERRORS)
-          .map((item) => normalizeLogValue(item, ancestors, errorDepth + 1, objectDepth));
+          .map((item, index) => normalizeLogValue(item, ancestors, errorDepth + 1, objectDepth, String(index)));
       } finally {
         ancestors.delete(rawErrors);
       }

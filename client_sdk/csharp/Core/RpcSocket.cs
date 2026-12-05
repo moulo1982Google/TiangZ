@@ -37,7 +37,10 @@ public sealed class RpcSocket : IDisposable
     private readonly SemaphoreSlim sendLock = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private ClientWebSocket? socket;
+    private Task? connectTask;
     private Task? receiveTask;
+    private Func<ClientWebSocket, byte[], CancellationToken, Task> sendFrameTransport =
+        static (ws, frame, token) => ws.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, token);
     private uint nextRpcId = 1;
     private int queuedMessages;
     private int closed;
@@ -60,53 +63,83 @@ public sealed class RpcSocket : IDisposable
 
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
-        if (State == ClientConnectionState.Connected) return;
-        if (State == ClientConnectionState.Closed || Volatile.Read(ref closed) != 0) throw new ClientRpcException("RPC socket is closed");
-        State = ClientConnectionState.Connecting;
+        cancellationToken.ThrowIfCancellationRequested();
+        Task activeConnect;
+        lock (pendingLock)
+        {
+            if (Volatile.Read(ref closed) != 0 || State == ClientConnectionState.Closed)
+            {
+                throw new ClientRpcException("RPC socket is closed");
+            }
+            if (State == ClientConnectionState.Connected && connectTask == null) return;
+            if (connectTask == null)
+            {
+                State = ClientConnectionState.Connecting;
+                connectTask = ConnectCoreAsync();
+            }
+            activeConnect = connectTask;
+        }
+        await WaitWithCancellationAsync(activeConnect, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ConnectCoreAsync()
+    {
         var created = new ClientWebSocket();
         Volatile.Write(ref socket, created);
-        if (Volatile.Read(ref closed) != 0)
-        {
-            State = ClientConnectionState.Closed;
-            DisposeSocketIfOwned(created);
-            throw new ClientRpcException("RPC socket is closed");
-        }
         try
-        {
-            await created.ConnectAsync(endpoint.ToUri(), cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            State = ClientConnectionState.Closed;
-            DisposeSocketIfOwned(created);
-            throw;
-        }
-        catch (Exception error)
-        {
-            State = ClientConnectionState.Closed;
-            DisposeSocketIfOwned(created);
-            if (Volatile.Read(ref closed) != 0) throw new ClientRpcException("RPC socket is closed", error);
-            throw new ClientRpcException($"无法连接 {endpoint.ToUri()}: {error.Message}", error);
-        }
-        var closedDuringConnect = false;
-        lock (pendingLock)
         {
             if (Volatile.Read(ref closed) != 0)
             {
-                State = ClientConnectionState.Closed;
-                closedDuringConnect = true;
+                DisposeSocketIfOwned(created);
+                throw new ClientRpcException("RPC socket is closed");
             }
-            else
+            try
             {
-                State = ClientConnectionState.Connected;
+                await created.ConnectAsync(endpoint.ToUri(), lifetime.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (Volatile.Read(ref closed) != 0 || lifetime.IsCancellationRequested)
+            {
+                DisposeSocketIfOwned(created);
+                throw new ClientRpcException("RPC socket is closed", error);
+            }
+            catch (Exception error)
+            {
+                lock (pendingLock)
+                {
+                    State = ClientConnectionState.Closed;
+                }
+                DisposeSocketIfOwned(created);
+                if (Volatile.Read(ref closed) != 0) throw new ClientRpcException("RPC socket is closed", error);
+                throw new ClientRpcException($"无法连接 {endpoint.ToUri()}: {error.Message}", error);
+            }
+
+            var closedDuringConnect = false;
+            lock (pendingLock)
+            {
+                if (Volatile.Read(ref closed) != 0)
+                {
+                    State = ClientConnectionState.Closed;
+                    closedDuringConnect = true;
+                }
+                else
+                {
+                    State = ClientConnectionState.Connected;
+                    receiveTask = ReceiveLoopAsync(created, lifetime.Token);
+                }
+            }
+            if (closedDuringConnect)
+            {
+                DisposeSocketIfOwned(created);
+                throw new ClientRpcException("RPC socket is closed");
             }
         }
-        if (closedDuringConnect)
+        finally
         {
-            DisposeSocketIfOwned(created);
-            throw new ClientRpcException("RPC socket is closed");
+            lock (pendingLock)
+            {
+                connectTask = null;
+            }
         }
-        receiveTask = ReceiveLoopAsync(created, lifetime.Token);
     }
 
     public async Task<TResponse> CallAsync<TRequest, TResponse>(
@@ -165,7 +198,20 @@ public sealed class RpcSocket : IDisposable
                 });
                 if (!timeout.IsCancellationRequested && IsPendingActive(rpcId, completion))
                 {
-                    await SendFrameAsync(frame, timeout.Token, () => !timeout.IsCancellationRequested && IsPendingActive(rpcId, completion)).ConfigureAwait(false);
+                    var sendTask = SendFrameAsync(
+                        frame,
+                        timeout.Token,
+                        lifetime.Token,
+                        () => !timeout.IsCancellationRequested && IsPendingActive(rpcId, completion));
+                    var finished = await Task.WhenAny(sendTask, completion.Task).ConfigureAwait(false);
+                    if (ReferenceEquals(finished, sendTask))
+                    {
+                        await sendTask.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        ObserveFaultedTask(sendTask);
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -200,7 +246,8 @@ public sealed class RpcSocket : IDisposable
     public async Task SendAsync<TMessage>(MessageDescriptor<TMessage> descriptor, TMessage message, CancellationToken cancellationToken = default)
     {
         EnsureConnected();
-        await SendFrameAsync(Frame.Pack(descriptor.MessageCode, descriptor.Encode(message)), cancellationToken).ConfigureAwait(false);
+        var sendTask = SendFrameAsync(Frame.Pack(descriptor.MessageCode, descriptor.Encode(message)), cancellationToken, lifetime.Token);
+        await WaitWithCancellationAsync(sendTask, cancellationToken).ConfigureAwait(false);
     }
 
     public Action On<TMessage>(MessageDescriptor<TMessage> descriptor, Action<TMessage> handler)
@@ -299,19 +346,75 @@ public sealed class RpcSocket : IDisposable
 
     public void Dispose() => Close();
 
-    private async Task SendFrameAsync(byte[] frame, CancellationToken cancellationToken, Func<bool>? shouldSend = null)
+    private async Task SendFrameAsync(
+        byte[] frame,
+        CancellationToken waitLockToken,
+        CancellationToken sendIoToken,
+        Func<bool>? shouldSend = null)
     {
-        var current = Volatile.Read(ref socket) ?? throw new ClientRpcException("RPC socket is not connected");
-        await sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await sendLock.WaitAsync(waitLockToken).ConfigureAwait(false);
         try
         {
+            // 持锁后再次读取 socket，避免并发 Close 后对已释放实例抛出 ObjectDisposedException。
+            // Re-read socket under sendLock so a concurrent Close fails with ClientRpcException instead of ObjectDisposedException.
+            var current = Volatile.Read(ref socket);
+            if (Volatile.Read(ref closed) != 0 || current == null)
+            {
+                throw new ClientRpcException("RPC socket is closed");
+            }
             if (shouldSend != null && !shouldSend()) return;
-            await current.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await sendFrameTransport(current, frame, sendIoToken).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException error) when (Volatile.Read(ref closed) != 0)
+            {
+                throw new ClientRpcException("RPC socket is closed", error);
+            }
+            catch (OperationCanceledException error) when (sendIoToken.IsCancellationRequested)
+            {
+                throw new ClientRpcException("RPC socket is closed", error);
+            }
         }
         finally
         {
             sendLock.Release();
         }
+    }
+
+    private static async Task WaitWithCancellationAsync(Task task, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.CanBeCanceled)
+        {
+            await task.ConfigureAwait(false);
+            return;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), canceled))
+        {
+            var finished = await Task.WhenAny(task, canceled.Task).ConfigureAwait(false);
+            if (ReferenceEquals(finished, canceled.Task))
+            {
+                ObserveFaultedTask(task);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        await task.ConfigureAwait(false);
+    }
+
+    private static void ObserveFaultedTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(
+            static completed => _ = completed.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task ReceiveLoopAsync(ClientWebSocket current, CancellationToken cancellationToken)

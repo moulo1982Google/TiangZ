@@ -204,15 +204,17 @@ mod kcp_audit_regressions {
                         }
                     }
                 } else if len >= 2 && buf[0] == CLOSE {
-                    break;
+                    return true;
                 }
             }
         });
 
         let mut client = KcpClient::connect(server_addr).await.expect("connect kcp");
 
-        // Duration::MAX 必须在写入 KCP 发送队列之前因 deadline 溢出直接拒绝。
-        // Duration::MAX must fail the pre-send deadline check before enqueuing any KCP segment.
+        // Duration::MAX 在 KcpClient::request 进入 self.kcp.send 前即被 checked_add 拒绝，
+        // 故会话发送队列与序号不被污染，随后发出的正常 echo 请求无任何脏帧串扰。
+        // Duration::MAX fails checked_add before KcpClient::request calls self.kcp.send, leaving
+        // session send queues untouched so the subsequent echo completes without dirty segments.
         let overflow_err = client
             .request(b"must-not-be-enqueued", Duration::MAX)
             .await
@@ -238,7 +240,14 @@ mod kcp_audit_regressions {
         assert!(data_packets_seen.load(Ordering::SeqCst) >= 1);
 
         client.close().await.expect("close client");
-        let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+        let saw_close = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("KCP loopback responder timed out waiting for CLOSE exit")
+            .expect("KCP loopback responder panicked");
+        assert!(
+            saw_close,
+            "KCP loopback responder must exit cleanly on CLOSE packet"
+        );
     }
 
     #[test]
