@@ -7,7 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # 参数按 JSON 数据传入，不解释命令文本。 / Arguments are JSON data, never shell command text.
 $stepArguments = [string[]](ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ArgumentsBase64))))
-Add-Type -TypeDefinition @'
+# 按源码哈希与 schema 版本缓存已编译的 Win32 Job 包装程序集，避免每次步骤调用 csc.exe 重编。 / Cache the compiled Win32 job wrapper assembly by schema version and source hash so repeated steps skip csc.exe startup overhead.
+$jobTypeSource = @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -163,6 +164,55 @@ public static class TiangZTestStepJob {
     }
 }
 '@
+if (-not ('TiangZTestStepJob' -as [type])) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes("v1:`n" + $jobTypeSource))
+        $hashHex = ([BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
+    } finally {
+        $sha256.Dispose()
+    }
+    $cacheRoot = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'TiangZ\cache\test-step-job' } else { Join-Path ([IO.Path]::GetTempPath()) 'tiangz-test-step-job-cache' }
+    $cacheDll = Join-Path $cacheRoot "tiangz-test-step-job-v1-$hashHex.dll"
+    $loaded = $false
+    try {
+        if (Test-Path -LiteralPath $cacheDll) {
+            Add-Type -Path $cacheDll
+            $loaded = [bool]('TiangZTestStepJob' -as [type])
+        }
+    } catch { $loaded = $false }
+    if (-not $loaded) {
+        $tmpDll = $null
+        try {
+            if (-not (Test-Path -LiteralPath $cacheRoot)) { [IO.Directory]::CreateDirectory($cacheRoot) | Out-Null }
+            $tmpDll = Join-Path $cacheRoot ("tiangz-test-step-job-v1-$hashHex.$PID." + [Guid]::NewGuid().ToString('N') + '.tmp.dll')
+            Add-Type -TypeDefinition $jobTypeSource -OutputAssembly $tmpDll -IgnoreWarnings
+            if (-not (Test-Path -LiteralPath $cacheDll)) {
+                try { [IO.File]::Move($tmpDll, $cacheDll) } catch { }
+            }
+            Get-ChildItem -LiteralPath $cacheRoot -Filter 'tiangz-test-step-job-*.tmp.dll' -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTimeUtc -lt ([DateTime]::UtcNow.AddMinutes(-10)) } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $cacheRoot -Filter 'tiangz-test-step-job-*.dll' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notlike '*.tmp.dll' } |
+                Sort-Object LastWriteTimeUtc -Descending |
+                Select-Object -Skip 4 |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+            if (-not ('TiangZTestStepJob' -as [type]) -and (Test-Path -LiteralPath $cacheDll)) {
+                Add-Type -Path $cacheDll
+            }
+            $loaded = [bool]('TiangZTestStepJob' -as [type])
+        } catch { $loaded = $false }
+        finally {
+            if ($tmpDll -and (Test-Path -LiteralPath $tmpDll)) {
+                Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not $loaded) {
+        Add-Type -TypeDefinition $jobTypeSource
+    }
+}
 try {
     exit [TiangZTestStepJob]::Run($Executable, $stepArguments, $WorkingDirectory)
 } catch {

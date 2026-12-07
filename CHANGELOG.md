@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.7.14 — 2026-12-06（正式版，标签 `v0.7.14`）
+
+相对 0.7.13：将固定依赖的 `TiangZ-DBProxy` Rust 客户端与 TypeScript SDK 从 `v0.7.6` 升级到 `v0.7.7`（`bf029d71`）；wire 协议格式、协议指纹、Stable Core API（212 个导出）与四端游戏客户端 SDK 源码均不变。宿主依赖的 DBProxy 客户端与运行时绑定变化，升级后须重建宿主并重启 Process。
+
+### 依赖
+
+- **`TiangZ-DBProxy` `v0.7.6` → `v0.7.7`（`bf029d71`）：**
+  - **Rust 客户端三包（`tiangz-dbproxy-client/core/protocol`）：** 多节点按两候选游标轮换并切分剩余请求预算；发帧前校验长度并维护单调帧计数活性；重连前记录 `first_may_have_sent`，仅对首次可能已发出的写请求将备用节点执行前拒绝/畸形响应收敛为首次连接错误（保留结果未知语义）；`SnapshotFlushQueue` 改为取消安全的先窥视后出队实现并增加默认 `65_536` 上限；core/protocol 增加 NUL 字节及 `> i64::MAX` 持久化字段校验。
+  - **TypeScript SDK（`@tiangz/dbproxy-sdk`）：** Node `Buffer`/`Uint8Array` 延迟发送、重试与返回边界统一做防御性深拷贝；`ApplyTradeTransaction` 键与标识按确定性 UTF-8 字节序比较；拒绝孤立 UTF-16 代理项并支持增补字符；补齐响应身份、`Save`/`SaveMulti` disposition 与期望版本号递增校验。同步修正 `tests/unit/dbproxy_request_budget.test.ts` 夹具中未按 `expectedRevision + 1n` 返回的 mock 版本号（生产代码未改）。
+- **工具（`tools/`）：** `test_step_job.ps1` 增加基于 `v1:` 与 C# 源码 SHA-256 的本机程序集 DLL 缓存（`%LOCALAPPDATA%\TiangZ\cache\test-step-job`），避免 Windows 下每次子步骤重复触发 `Add-Type`/`csc.exe` 约 30 秒编译开销，并保留只读/锁冲突时的内存编译兜底；同步将 `check_module_model_exports.mjs` 的 `model-exports` 默认超时从 `30_000ms` 放宽到 `120_000ms`（保留 `--timeout-ms` 参数覆盖与 300s 外层上限）。
+- **升级影响：** 宿主 `--version` 升至 `0.7.14` 且 DBProxy 客户端依赖更新，须重新编译宿主、重新生成运行时包并重启 Process；四端游戏客户端 SDK（C#/C++/Godot/TS）与既有协议锁逐字节不变，无需因本版重编游戏客户端（若从 0.7.12 及更早版本跨版本升级，仍须同步 0.7.13 的客户端 SDK 改动）。
+
 ## 0.7.13 — 2026-12-04（正式版，标签 `v0.7.13`）
 
 相对 0.7.12：全仓异常隔离、Rust/C++ FFI 与 KCP 边界、四端客户端 SDK（TS/C#/C++/Godot）及静态门禁与跨语言回归套件加固。Stable Core API（212 个导出）与既有协议锁保持逐字节不变；宿主与客户端 SDK 源码均有改动，升级后须重建宿主并重新同步客户端 SDK 副本。

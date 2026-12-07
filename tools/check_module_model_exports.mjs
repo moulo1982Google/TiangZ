@@ -6,10 +6,11 @@ import { runTestStep } from "./test_step_runner.mjs";
 import { resolveHostProfile } from "./host_profile.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
+const DEFAULT_MODEL_EXPORT_TIMEOUT_MS = 120_000;
 
 /** 在一个受期限约束的子进程检查真实登记，结束后只清理本次临时目录。 / Check real registration in one bounded child and clean only its temporary directory. */
 export async function checkModuleModelExports({ modulesDirectory = path.join(root, "modules"), hostProfile = "modules",
-  timeoutMs = 30_000, maxOutputBytes = 4 * 1024 * 1024, signal } = {}) {
+  timeoutMs = DEFAULT_MODEL_EXPORT_TIMEOUT_MS, maxOutputBytes = 4 * 1024 * 1024, signal } = {}) {
   if (hostProfile !== "modules") throw new Error("Model export checks require the modules host profile");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new Error("Model export check timeout must be a positive integer");
   const temporary = await mkdtemp(path.join(os.tmpdir(), "tiangz-model-exports-"));
@@ -53,7 +54,7 @@ async function main() {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, abort);
   try {
     const result = await checkModuleModelExports({ modulesDirectory: argumentValue("--modules-dir") ?? process.env.TIANGZ_MODULES_DIR,
-      hostProfile: resolveHostProfile(), timeoutMs: Number(argumentValue("--timeout-ms") ?? 30_000), signal: controller.signal });
+      hostProfile: resolveHostProfile(), timeoutMs: Number(argumentValue("--timeout-ms") ?? DEFAULT_MODEL_EXPORT_TIMEOUT_MS), signal: controller.signal });
     if (json) process.stdout.write(`${JSON.stringify(result)}\n`);
     else if (result.ok) process.stdout.write(`[check:model-exports] checked ${result.modules.length} modules; Native execution and service startup not verified\n`);
     else {

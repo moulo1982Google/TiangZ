@@ -22,7 +22,7 @@ function fixture(timeout = 100) {
     supportsRequestTimeout: true, requestTimeoutMs: timeout, monotonicNowMs: () => now,
     load: vi.fn<DbProxyTransport["load"]>(async (_record, budget) => { options.push(budget!.timeoutMs); return undefined; }),
     save: vi.fn<DbProxyTransport["save"]>(async (write, budget) => {
-      options.push(budget!.timeoutMs); writes.push(write); return { disposition: "applied", revision: 1n };
+      options.push(budget!.timeoutMs); writes.push(write); return { disposition: "applied", revision: (write.expectedRevision ?? 0n) + 1n };
     }),
     enqueueSnapshot: vi.fn<DbProxyTransport["enqueueSnapshot"]>(async (_write, budget) => { options.push(budget!.timeoutMs); }),
   };
