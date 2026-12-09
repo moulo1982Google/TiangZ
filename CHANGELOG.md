@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.7.15 — 2026-12-08（正式版，标签 `v0.7.15`）
+
+相对 0.7.14：将固定依赖的 `TiangZ-DBProxy` Rust 客户端与 TypeScript SDK 从 `v0.7.7` 升级到 `v0.7.8`（`0e168f8`），并同步将 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级至 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告；wire 协议格式、协议指纹、Stable Core API（212 个导出）与四端游戏客户端 SDK 源码均不变。宿主 `--version` 升至 `0.7.15`，升级后须重建宿主并重启 Process。
+
+### 依赖
+
+- **`TiangZ-DBProxy` `v0.7.7` → `v0.7.8`（`0e168f8`）：**
+  - DBProxy 自身 `Cargo.lock` 升级 `serde_json`（`1.0.151` → `1.0.157`），服务端、存储、Rust 客户端与 TypeScript SDK 无代码改动。
+- **`serde_json` `1.0.151` → `1.0.157`（`Cargo.lock`）：**
+  - 修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告（随依赖解析新增 `foldhash v0.2.0`）。
+- **升级影响：** 宿主 `--version` 升至 `0.7.15`，须重新编译宿主、重新生成运行时包并重启 Process；四端游戏客户端 SDK（C#/C++/Godot/TS）与既有协议锁逐字节不变，无需因本版重编游戏客户端。
+
 ## 0.7.14 — 2026-12-06（正式版，标签 `v0.7.14`）
 
 相对 0.7.13：将固定依赖的 `TiangZ-DBProxy` Rust 客户端与 TypeScript SDK 从 `v0.7.6` 升级到 `v0.7.7`（`bf029d71`）；wire 协议格式、协议指纹、Stable Core API（212 个导出）与四端游戏客户端 SDK 源码均不变。宿主依赖的 DBProxy 客户端与运行时绑定变化，升级后须重建宿主并重启 Process。

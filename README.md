@@ -1,4 +1,4 @@
-> 本轮发布：`v0.7.14`（2026-12-06）：将固定依赖的 `TiangZ-DBProxy` Rust 客户端三包（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK（`@tiangz/dbproxy-sdk`）从 `v0.7.6` 升级到 `v0.7.7`（`bf029d71`），合入客户端备用节点语义、帧活性、输入契约与 TS SDK 防御性拷贝/校验加固。wire 协议、协议指纹、`app/core/public-api.lock.json`（212 个导出）与游戏客户端 SDK 保持不变；宿主二进制与启动包须重建并重启 Process。见 [RELEASE-v0.7.14.md](RELEASE-v0.7.14.md)。
+> 本轮发布：`v0.7.15`（2026-12-08）：将固定依赖的 `TiangZ-DBProxy` Rust 客户端三包（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK（`@tiangz/dbproxy-sdk`）从 `v0.7.7` 升级到 `v0.7.8`（`0e168f8`），并同步将主仓库 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级到 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告。wire 协议、协议指纹、`app/core/public-api.lock.json`（212 个导出）与游戏客户端 SDK 保持不变；宿主二进制与启动包须重建并重启 Process。见 [RELEASE-v0.7.15.md](RELEASE-v0.7.15.md)。
 
 # TiangZ
 [![verify](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml)
@@ -8,7 +8,7 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ?label=license)](LICENSE)
 
-TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.7.14`（2026-12-06 正式版）；上一正式版 `v0.6.5` 于 2026-09-30 发布。
+TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.7.15`（2026-12-08 正式版）；上一正式版 `v0.6.5` 于 2026-09-30 发布。
 
 MMORPG 不再是内置宿主：服务端模块、协议、配置、Native 游戏数据与六个客户端都在同级 TiangZ-Examples。TiangZ-ModuleGame 和 TiangZ-WoW335 显式依赖该 MMORPG 模块；SLG 不需要安装它。
 
