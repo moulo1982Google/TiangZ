@@ -25,6 +25,16 @@ npm run project:create -- --path ../MyGame --id org.example.game
 
 VS Code Developer Tools 提供创建、检查和导航入口；不安装插件也能使用相同的宿主命令。详见[模块入门工程](docs/tutorials/module-starter.md)。
 
+### AI 插件（Antigravity）
+
+如果使用 Antigravity，可直接安装官方 AI 插件：
+
+```powershell
+agy plugin install https://github.com/moulo1982Google/TiangZ-AI-Plugins/tree/main/tiangz-game-backend-antigravity
+```
+
+安装后，当你想新建后端游戏时，AI 会先确认保存路径与模块模式并自动拉取最新稳定版 `TiangZ`、初始化工程和跑通 `smoke`，同时随包提供只读设计顾问 MCP 与开发规范技能。[TiangZ-AI-Plugins](https://github.com/moulo1982Google/TiangZ-AI-Plugins) 仓库还同时维护 Codex、Claude Code 与 Cindy 插件包。
+
 ## 看代码
 
 | 目录 | 内容 |
