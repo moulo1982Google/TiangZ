@@ -1,5 +1,6 @@
 pub mod buffer_budget;
 pub mod navigation;
+pub mod v8_thread_token;
 
 #[cfg(feature = "kcp")]
 pub mod kcp;

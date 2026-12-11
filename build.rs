@@ -24,6 +24,13 @@ fn main() {
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR missing"));
     std::fs::write(output.join("module_native.rs"), bridge)
         .expect("cannot write module Native bridge");
+    if std::env::var_os("CARGO_PKG_NAME").as_deref()
+        == Some(std::ffi::OsStr::new("tiangz-module-host"))
+    {
+        // 组合宿主通过单一 TiangZ(tiangz_transport) 依赖复用原生库与 TLS 登记表，跳过重复 C/C++ 编译。
+        // Composite host links the single TiangZ(tiangz_transport) lib crate; skip duplicate C/C++ builds.
+        return;
+    }
     println!("cargo:rerun-if-changed=third_party/kcp/ikcp.c");
     println!("cargo:rerun-if-changed=third_party/kcp/ikcp.h");
     println!("cargo:rerun-if-changed=src/native/kcp_shim.c");

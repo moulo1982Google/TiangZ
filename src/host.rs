@@ -559,6 +559,9 @@ fn create_runtime_with_workers(
     workers: bool,
 ) -> Result<JsRuntime, AnyError> {
     Handle::try_current().context("V8 creation requires an entered Tokio runtime context")?;
+    let isolate_binding =
+        tiangz_transport::v8_thread_token::V8IsolateBinding::register_current_thread()
+            .context("failed to register V8 isolate thread ownership")?;
     let mut extensions = vec![
         ets_runtime_host::init(),
         crate::dbproxy::init(),
@@ -586,6 +589,7 @@ fn create_runtime_with_workers(
     });
 
     runtime.op_state().borrow_mut().put(workers);
+    runtime.op_state().borrow_mut().put(isolate_binding);
     runtime.execute_script(
         "ets-runtime:bootstrap.js",
         r#"
@@ -1017,6 +1021,69 @@ mod tests {
             .err()
             .expect("missing Tokio context must fail before creating the V8 isolate");
         assert!(error.to_string().contains("Tokio runtime context"));
+        assert_eq!(
+            tiangz_transport::v8_thread_token::current_v8_isolate_instance(),
+            None
+        );
+    }
+
+    #[test]
+    fn host_runtime_registers_v8_thread_token_rejects_overlap_and_increments_on_recreate() {
+        use tiangz_transport::v8_thread_token::{
+            V8ThreadTokenError, current_v8_isolate_instance, with_v8_op_token, with_v8_thread_token,
+        };
+
+        let event_loop = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = event_loop.enter();
+        assert_eq!(current_v8_isolate_instance(), None);
+
+        // 1) 预检与正式运行时在同一线程顺序创建：前者 drop 后自动注销，后者获得严格递增的新代次。
+        // 1) Sequential preflight and live runtimes on the same thread: drop unregisters the first and increments the next id.
+        let preflight_id = {
+            let preflight = create_preflight_runtime(0).unwrap();
+            let state = preflight.op_state();
+            let borrowed = state.borrow();
+            let id = with_v8_op_token(&borrowed, |token| token.instance_id()).unwrap();
+            assert_eq!(current_v8_isolate_instance(), Some(id));
+            // 同一线程存在活动 isolate 时，禁止重叠创建第二个运行时。
+            // Overlapping runtime creation on the same thread must fail cleanly without leaking registration.
+            let overlap = create_runtime(false, 0)
+                .err()
+                .expect("overlapping JsRuntime on same thread must be rejected");
+            assert!(
+                overlap
+                    .chain()
+                    .any(|cause| cause.to_string().contains("already owns active V8 isolate"))
+            );
+            assert_eq!(current_v8_isolate_instance(), Some(id));
+            id
+        };
+        assert_eq!(current_v8_isolate_instance(), None);
+        assert_eq!(
+            with_v8_thread_token(preflight_id, |_| ()),
+            Err(V8ThreadTokenError::NotRegistered)
+        );
+
+        let live_id = {
+            let live = create_runtime(false, 0).unwrap();
+            let state = live.op_state();
+            let borrowed = state.borrow();
+            let id = with_v8_op_token(&borrowed, |token| token.instance_id()).unwrap();
+            assert!(id > preflight_id);
+            assert_eq!(
+                with_v8_thread_token(preflight_id, |_| ()),
+                Err(V8ThreadTokenError::InstanceMismatch {
+                    expected: preflight_id,
+                    actual: id,
+                })
+            );
+            id
+        };
+        assert!(live_id > preflight_id);
+        assert_eq!(current_v8_isolate_instance(), None);
     }
 
     #[tokio::test]

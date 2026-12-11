@@ -47,11 +47,15 @@ for (const { index, module } of moduleEntries) {
   if (crate.targets.some((target) => target.kind.includes("custom-build"))) throw new Error(`module Native crates cannot run custom build scripts: ${module.id}`);
   dependencies.push(`tiangz_module_${index} = { package = ${quote(module.native.crateName)}, path = ${quote(crateRoot)} }`);
 }
+const engineRealRoot = await realpath(root);
 let manifest = await readFile(path.join(root, "Cargo.toml"), "utf8");
+// 组合宿主必须以 path 依赖复用宿主 TiangZ(tiangz_transport) 库 crate，禁止再编译第二份 [lib] 导致 TLS 与类型身份分裂。
+// Composite host must depend on the single TiangZ(tiangz_transport) lib crate instead of compiling a duplicate [lib] that splits TLS and TypeIds.
 manifest = manifest.replace("[package]", `[package]\nautobins = false\nbuild = ${quote(path.join(root, "build.rs"))}`)
   .replace('name = "TiangZ"', 'name = "tiangz-module-host"')
-  .replace('path = "src/transport_lib.rs"', `path = ${quote(path.join(root, "src/transport_lib.rs"))}`)
-  .replace("[dependencies]", `[dependencies]\n${dependencies.join("\n")}`);
+  .replace(/\[lib\]\r?\nname = "tiangz_transport"\r?\npath = "src\/transport_lib\.rs"\r?\n?/, "")
+  .replace('kcp = []', 'kcp = ["tiangz_transport/kcp"]')
+  .replace("[dependencies]", `[dependencies]\ntiangz_transport = { package = "TiangZ", path = ${quote(engineRealRoot)}, default-features = false }\n${dependencies.join("\n")}`);
 manifest += `\n[workspace]\n\n[[bin]]\nname = "TiangZ"\npath = ${quote(path.join(root, "src/main.rs"))}\n`;
 await writeFile(path.join(directory, "Cargo.toml"), manifest);
 const hasBinaryWorkers = moduleEntries.some((entry) => entry.binaryWorkers.length > 0);
