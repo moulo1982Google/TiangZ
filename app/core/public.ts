@@ -110,7 +110,33 @@ export type {
   SessionRpcHandler,
 } from "./process/sessionHandlers";
 export { SceneMessageHelper } from "./process/SceneMessageHelper";
+export type { ActorLocationTarget } from "./process/ActorLocation";
+export type { SceneCallOptions, SceneSendOptions } from "./process/context";
 export { EntryScene } from "./process/EntryScene";
+export {
+  CompareResourceLeaseEpoch,
+  decodeResourceLeaseEnvelope,
+  encodeResourceLeaseEnvelope,
+  HasResourceLeaseFenceCapability,
+  RequireResourceLeaseFenceCapability,
+  RESOURCE_LEASE_ENVELOPE_VERSION,
+  RESOURCE_LEASE_FENCE_CAPABILITY,
+  ResourceEpochFenceTable,
+  ResourceLeaseEnvelopeMsgCode,
+} from "./process/ResourceLeaseFence";
+export type {
+  GateEgressLeaseTag,
+  GateLeaseFloorReadyReceipt,
+  NodeCapabilitySet,
+  ResourceEpochFenceMetricsSnapshot,
+  ResourceEpochFloorRecord,
+  ResourceFenceCheckReason,
+  ResourceFenceCheckResult,
+  ResourceLeaseCredential,
+  ResourceLeaseEnvelope,
+  ResourceLeaseEnvelopeInput,
+  ResourceLeaseKey,
+} from "./process/ResourceLeaseFence";
 export type {
   CustomMetricSnapshot,
   CustomMetricKind,

@@ -17,8 +17,17 @@ import {
 import { Logger } from "../logging/Logger";
 import { CurrentTraceContext, RunTraceSpan } from "../telemetry/TraceContext";
 import { encodeTraceEnvelope } from "./TraceEnvelope";
+import {
+  encodeResourceLeaseEnvelope,
+  ResourceLeaseEnvelopeMsgCode,
+  type ResourceLeaseCredential,
+} from "./ResourceLeaseFence";
 
-export interface SceneCallOptions { timeoutMs?: number; }
+/** Scene RPC/单向发送可选参数；指定 resourceLease 时自动封装 ResourceLease (29995) 内部信封。 / Optional parameters for Scene RPC/one-way sends; providing resourceLease wraps the frame in a ResourceLease (29995) internal envelope. */
+export interface SceneCallOptions {
+  timeoutMs?: number;
+  resourceLease?: ResourceLeaseCredential;
+}
 export type SceneSendOptions = SceneCallOptions;
 
 export class SceneCallContext {
@@ -92,7 +101,12 @@ export class SceneCallContext {
         frame: innerFrame,
         rpcId,
       });
-      const responseFrame = await this.callFrame(target.scene, frame, options);
+      const effectiveLease = resolveEffectiveResourceLease(target.resourceLease, options.resourceLease);
+      const responseFrame = await this.callFrame(
+        target.scene,
+        frame,
+        effectiveLease ? { ...options, resourceLease: effectiveLease } : options,
+      );
       return this.decodeRpcResponse(descriptor, responseFrame, rpcId);
     } finally {
       this.inFlightRpcIds.delete(rpcId);
@@ -119,7 +133,12 @@ export class SceneCallContext {
         frame: innerFrame,
         rpcId: internalRpcId,
       });
-      const responseFrame = await this.callFrame(target.scene, envelope, options);
+      const effectiveLease = resolveEffectiveResourceLease(target.resourceLease, options.resourceLease);
+      const responseFrame = await this.callFrame(
+        target.scene,
+        envelope,
+        effectiveLease ? { ...options, resourceLease: effectiveLease } : options,
+      );
       if (responseFrame.length < 2 || readU16BE(responseFrame, 0) !== expectedResponseCode) {
         throw new RpcError(
           SystemErrCode.UnexpectedResponseCode,
@@ -186,7 +205,8 @@ export class SceneCallContext {
           },
         },
         async (trace) => {
-          const routedFrame = trace ? encodeTraceEnvelope(frame, trace) : frame;
+          const leasedFrame = wrapOptionalResourceLease(frame, options.resourceLease);
+          const routedFrame = trace ? encodeTraceEnvelope(leasedFrame, trace) : leasedFrame;
           if (!isLocal) {
             return await callRemoteScene(
               this.self,
@@ -246,7 +266,12 @@ export class SceneCallContext {
       fenceToken: target.fenceToken,
       frame: innerFrame,
     });
-    return this.sendFrame(target.scene, frame, options);
+    const effectiveLease = resolveEffectiveResourceLease(target.resourceLease, options.resourceLease);
+    return this.sendFrame(
+      target.scene,
+      frame,
+      effectiveLease ? { ...options, resourceLease: effectiveLease } : options,
+    );
   }
 
   /** 使用与 RPC 相同的本地/远程错误映射发送不透明帧。 / Sends an opaque frame through the same local/remote error mapping as RPC calls. */
@@ -279,7 +304,8 @@ export class SceneCallContext {
           },
         },
         (trace) => {
-          const routedFrame = trace ? encodeTraceEnvelope(frame, trace) : frame;
+          const leasedFrame = wrapOptionalResourceLease(frame, options.resourceLease);
+          const routedFrame = trace ? encodeTraceEnvelope(leasedFrame, trace) : leasedFrame;
           const result = isLocal
             ? this.localRouter.sendLocalScene(this.self.name, target.name, routedFrame)
             : sendRemoteScene(this.self, target, routedFrame, options.timeoutMs ?? 5000);
@@ -321,11 +347,63 @@ export class SceneCallContext {
   }
 }
 
-/** 保留本地准入与缺失目标错误码，并在重映射包装时附带原始 cause 供日志排障。 / Preserves local admission and missing-target error codes, attaching the original cause when wrapping remapped errors. */
+/** 按需把待发送帧封装进 ResourceLease (29995) 内部信封，并拒绝重复封装。 / Optionally wraps an outgoing frame in a ResourceLease (29995) internal envelope while rejecting double-wrapping. */
+function wrapOptionalResourceLease(
+  frame: Uint8Array,
+  resourceLease: ResourceLeaseCredential | undefined,
+): Uint8Array {
+  if (!resourceLease) return frame;
+  if (frame.byteLength >= 2 && readU16BE(frame, 0) === ResourceLeaseEnvelopeMsgCode) {
+    throw new RpcError(
+      SystemErrCode.MalformedFrame,
+      "frame is already wrapped in a ResourceLease envelope",
+    );
+  }
+  return encodeResourceLeaseEnvelope({
+    tenantId: resourceLease.tenantId,
+    resourceType: resourceLease.resourceType,
+    resourceId: resourceLease.resourceId,
+    authorityEra: resourceLease.authorityEra,
+    epoch: resourceLease.epoch,
+    ownerInstance: resourceLease.ownerInstance,
+    frame,
+  });
+}
+
+/** 合并目标路由与调用参数中的租约凭证；两者同时存在但不一致时立即拒绝。 / Reconciles target-bound and per-call lease credentials, rejecting conflicting credentials. */
+function resolveEffectiveResourceLease(
+  targetLease: ResourceLeaseCredential | undefined,
+  optionLease: ResourceLeaseCredential | undefined,
+): ResourceLeaseCredential | undefined {
+  if (!targetLease) return optionLease;
+  if (!optionLease) return targetLease;
+  if (
+    targetLease.tenantId !== optionLease.tenantId ||
+    targetLease.resourceType !== optionLease.resourceType ||
+    targetLease.resourceId !== optionLease.resourceId ||
+    targetLease.authorityEra !== optionLease.authorityEra ||
+    targetLease.epoch !== optionLease.epoch ||
+    targetLease.ownerInstance !== optionLease.ownerInstance
+  ) {
+    throw new RpcError(
+      SystemErrCode.ResourceLeaseFenceRejected,
+      `conflicting ResourceLease credentials between ActorLocationTarget and call options for ${targetLease.resourceType}/${targetLease.resourceId}`,
+    );
+  }
+  return optionLease;
+}
+
+/** 保留本地准入、缺失目标与租约/能力拒绝错误码，并在重映射包装时附带原始 cause 供日志排障。 / Preserves local admission, missing-target, and lease/capability error codes, attaching the original cause when wrapping remapped errors. */
 function mapSceneTransportError(error: unknown): RpcError {
   if (
     error instanceof RpcError &&
-    (error.code === SystemErrCode.SceneOverloaded || error.code === SystemErrCode.SceneNotFound)
+    (
+      error.code === SystemErrCode.SceneOverloaded ||
+      error.code === SystemErrCode.SceneNotFound ||
+      error.code === SystemErrCode.ResourceLeaseFenceRejected ||
+      error.code === SystemErrCode.CapabilityUnsupported ||
+      error.code === SystemErrCode.MalformedFrame
+    )
   ) {
     return error;
   }

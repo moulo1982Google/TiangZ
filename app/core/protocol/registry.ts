@@ -11,6 +11,7 @@ import {
   RunTraceSpan,
   type TraceContextValue,
 } from "../telemetry/TraceContext";
+import type { ResourceLeaseCredential } from "../process/ResourceLeaseFence";
 
 export interface Route<TReq, TResp> {
   responseCode: number;
@@ -27,6 +28,7 @@ export interface ProtocolContext {
   connectionId?: number;
   actorInstanceId?: number;
   actorLocationFenceToken?: bigint;
+  resourceLease?: ResourceLeaseCredential;
   msgcode?: number;
   rpcId?: number;
   requestId?: string;

@@ -2,6 +2,7 @@
   "schemaVersion": 3,
   "stableExports": [
     "ActorId",
+    "ActorLocationTarget",
     "ActorRef",
     "ActorUnit",
     "BroadcastAudience",
@@ -21,6 +22,7 @@
     "ClientRouteResolver",
     "Codec",
     "CommitPreparedTransfer",
+    "CompareResourceLeaseEpoch",
     "Component",
     "ComponentCtor",
     "CoroutineLockDomain",
@@ -52,9 +54,12 @@
     "GameModuleDefinition",
     "GameModuleIdentity",
     "GameUpdateConfig",
+    "GateEgressLeaseTag",
+    "GateLeaseFloorReadyReceipt",
     "GlobalId",
     "GlobalIdConfig",
     "GlobalIdSystem",
+    "HasResourceLeaseFenceCapability",
     "HostDbProxyRecords",
     "HostDbProxyTransport",
     "HostStreamConsumer",
@@ -100,6 +105,7 @@
     "MessageRouting",
     "ModuleConfigCandidate",
     "ModuleConfigRegistry",
+    "NodeCapabilitySet",
     "OwnedTimerOptions",
     "PersistentEntityId",
     "PreparedTransferOptions",
@@ -116,6 +122,19 @@
     "ProcessSchedulingConfig",
     "ProtocolContext",
     "QueuedEntityRepository",
+    "RESOURCE_LEASE_ENVELOPE_VERSION",
+    "RESOURCE_LEASE_FENCE_CAPABILITY",
+    "RequireResourceLeaseFenceCapability",
+    "ResourceEpochFenceMetricsSnapshot",
+    "ResourceEpochFenceTable",
+    "ResourceEpochFloorRecord",
+    "ResourceFenceCheckReason",
+    "ResourceFenceCheckResult",
+    "ResourceLeaseCredential",
+    "ResourceLeaseEnvelope",
+    "ResourceLeaseEnvelopeInput",
+    "ResourceLeaseEnvelopeMsgCode",
+    "ResourceLeaseKey",
     "RpcDescriptor",
     "RpcError",
     "RpcRouting",
@@ -124,6 +143,7 @@
     "RuntimeDataPackRegistry",
     "RuntimeEntrySceneConfig",
     "Scene",
+    "SceneCallOptions",
     "SceneConfig",
     "SceneEventHandlerOptions",
     "SceneEventScope",
@@ -137,6 +157,7 @@
     "SceneMetricsSnapshot",
     "SceneRef",
     "SceneRpcHandler",
+    "SceneSendOptions",
     "SceneTaskScope",
     "SceneTaskSignal",
     "SceneType",
@@ -183,12 +204,14 @@
     "actor",
     "applyEntityExtensions",
     "component",
+    "decodeResourceLeaseEnvelope",
     "defineEventBroadcast",
     "defineGameModule",
     "defineLatestBroadcast",
     "defineSyncEvent",
     "defineVetoEvent",
     "encodePacket",
+    "encodeResourceLeaseEnvelope",
     "entityExtensionHandler",
     "entryScene",
     "hotfixFor",
@@ -214,12 +237,18 @@
     "utf8Encode",
     "vetoEventHandler"
   ],
-  "apiSurfaceHash": "9f6da82c6b9c755bd4bd33d366be521ca7ec1fe0de47d4863a1c64140a3d3640",
+  "apiSurfaceHash": "744985855c71550103329c67ed964633a960cc3e75625b497206ac228249cdb4",
   "apiSurface": [
     {
       "name": "ActorId",
       "declarations": [
         "export type ActorId = EntityId;"
+      ]
+    },
+    {
+      "name": "ActorLocationTarget",
+      "declarations": [
+        "export interface ActorLocationTarget {\ninstanceId: number;\nscene: SceneConfig;\nfenceToken?: bigint;\nresourceLease?: ResourceLeaseCredential;\n}"
       ]
     },
     {
@@ -334,6 +363,12 @@
       "name": "CommitPreparedTransfer",
       "declarations": [
         "export declare function CommitPreparedTransfer<TSnapshot, TTarget>(options: PreparedTransferOptions<TSnapshot, TTarget>): TTarget;"
+      ]
+    },
+    {
+      "name": "CompareResourceLeaseEpoch",
+      "declarations": [
+        "export declare function CompareResourceLeaseEpoch(leftEra: bigint, leftEpoch: bigint, rightEra: bigint, rightEpoch: bigint): -1 | 0 | 1;"
       ]
     },
     {
@@ -483,7 +518,7 @@
     {
       "name": "EntryScene",
       "declarations": [
-        "export declare abstract class EntryScene extends Scene {\nprotected readonly config: RuntimeEntrySceneConfig;\nprotected readonly registry: ProtocolRegistry;\nprotected readonly ctx: SceneCallContext;\nreadonly scenes: SceneMessageHelper;\nprotected readonly actorLocations: ActorLocationDirectory;\nprotected readonly mailbox: SceneMailboxType;\nconstructor(config: RuntimeEntrySceneConfig, knownRpcs?: readonly AnyRpcDescriptor[], knownMessages?: readonly AnyMessageDescriptor[]);\nprotected createSession(connectionId: number): Session<any[]>;\nprotected addSession<T extends Session<any[]>>(connectionId: number, ctor: ActorCtor<T>, ...awakeArgs: ActorAwakeArgs<T>): T;\nprotected getSession<T extends Session<any[]> = Session<any[]>>(connectionId: number): T | undefined;\nprotected getSessions<T extends Session<any[]> = Session<any[]>>(): readonly T[];\nget self(): SceneConfig;\nget logger(): Logger;\nstartupMessage(): string;\nprotected onStart(): MaybePromise<void>;\nprotected onClientReceive(_connectionId: number): void;\nprotected consumeClientControlFrame(_connectionId: number, _frame: Uint8Array): boolean;\nprotected onClientSendQueued(_connectionIds: readonly number[]): void;\nprotected onClientLatestFrameQueued(_connectionIds: readonly number[]): void;\nprotected actorTransferMetricSnapshot(): CustomMetricSnapshot;\nprotected actorLatestForwardMetricSnapshot(): CustomMetricSnapshot;\nprotected beginActorTransfer(connectionId: number): void;\nprotected finishActorTransfer(connectionId: number): void;\nprotected cancelActorTransfer(connectionId: number): void;\nprotected onReady(): MaybePromise<void>;\nprotected onStop(): MaybePromise<void>;\npushHostFrame(connectionId: number, frame: Uint8Array): void;\npushHostControlFrame(connectionId: number, frame: Uint8Array): void;\npushHostDisconnect(connectionId: number): void;\npushHostHttpRequest(requestId: number, payload: Uint8Array): void;\nupdate(maxFrames?: number, includeMetrics?: boolean): SceneUpdateResult;\nprotected registerHandlers(): void;\nSpawnChildScene<T extends Scene>(localId: string, ctor: SceneCtor<T>): T;\nDespawnChildScene(localId: string): boolean;\nRunLocalActorMailbox<TActor extends ActorUnit<any[]>, TResult>(actor: TActor, body: (current: TActor) => MaybePromise<TResult>): MaybePromise<TResult>;\nprotected onDisconnect(_connectionId: number): MaybePromise<void>;\nprotected disconnectClient(connectionId: number): void;\nprotected sendClient<TMessage extends IMessage>(connectionId: number, descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprotected sendClientMany<TMessage extends IMessage>(connectionIds: readonly number[], descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprotected sendClientFrameMany(connectionIds: readonly number[], frame: Uint8Array, delivery?: ClientFrameDelivery): void;\ndispatchLocalCall(frame: Uint8Array): Promise<Uint8Array>;\ndispatchLocalSend(frame: Uint8Array): MaybePromise<void>;\nmailboxMetricsSnapshot(): MailboxMetricsSnapshot;\nmetricsSnapshot(): SceneMetricsSnapshot;\n}"
+        "export declare abstract class EntryScene extends Scene {\nprotected readonly config: RuntimeEntrySceneConfig;\nprotected readonly registry: ProtocolRegistry;\nprotected readonly ctx: SceneCallContext;\nreadonly scenes: SceneMessageHelper;\nprotected readonly actorLocations: ActorLocationDirectory;\nprotected readonly mailbox: SceneMailboxType;\nconstructor(config: RuntimeEntrySceneConfig, knownRpcs?: readonly AnyRpcDescriptor[], knownMessages?: readonly AnyMessageDescriptor[]);\nprotected createSession(connectionId: number): Session<any[]>;\nprotected addSession<T extends Session<any[]>>(connectionId: number, ctor: ActorCtor<T>, ...awakeArgs: ActorAwakeArgs<T>): T;\nprotected getSession<T extends Session<any[]> = Session<any[]>>(connectionId: number): T | undefined;\nprotected getSessions<T extends Session<any[]> = Session<any[]>>(): readonly T[];\nget self(): SceneConfig;\nget logger(): Logger;\nstartupMessage(): string;\nprotected onStart(): MaybePromise<void>;\nprotected onClientReceive(_connectionId: number): void;\nprotected consumeClientControlFrame(_connectionId: number, _frame: Uint8Array): boolean;\nprotected onClientSendQueued(_connectionIds: readonly number[]): void;\nprotected onClientLatestFrameQueued(_connectionIds: readonly number[]): void;\nprotected actorTransferMetricSnapshot(): CustomMetricSnapshot;\nprotected actorLatestForwardMetricSnapshot(): CustomMetricSnapshot;\nprotected beginActorTransfer(connectionId: number): void;\nprotected finishActorTransfer(connectionId: number): void;\nprotected cancelActorTransfer(connectionId: number): void;\nprotected onReady(): MaybePromise<void>;\nprotected onStop(): MaybePromise<void>;\npushHostFrame(connectionId: number, frame: Uint8Array): void;\npushHostControlFrame(connectionId: number, frame: Uint8Array): void;\npushHostDisconnect(connectionId: number): void;\npushHostHttpRequest(requestId: number, payload: Uint8Array): void;\nupdate(maxFrames?: number, includeMetrics?: boolean): SceneUpdateResult;\nprotected registerHandlers(): void;\nSpawnChildScene<T extends Scene>(localId: string, ctor: SceneCtor<T>): T;\nDespawnChildScene(localId: string): boolean;\nRunLocalActorMailbox<TActor extends ActorUnit<any[]>, TResult>(actor: TActor, body: (current: TActor) => MaybePromise<TResult>): MaybePromise<TResult>;\nprotected onDisconnect(_connectionId: number): MaybePromise<void>;\nprotected disconnectClient(connectionId: number): void;\nprotected sendClient<TMessage extends IMessage>(connectionId: number, descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprotected sendClientMany<TMessage extends IMessage>(connectionIds: readonly number[], descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprotected sendClientFrameMany(connectionIds: readonly number[], frame: Uint8Array, delivery?: ClientFrameDelivery): void;\ngetRuntimeCapabilities(): readonly string[];\nhasRuntimeCapability(capability: string): boolean;\nsetRuntimeCapabilities(capabilities: readonly string[]): void;\nprotected get resourceLeaseFences(): ResourceEpochFenceTable;\ninstallGateLeaseFloor(credential: ResourceLeaseCredential, nowMs?: number): GateLeaseFloorReadyReceipt;\nadvanceResourceAuthorityEra(tenantId: string, newAuthorityEra: bigint): number;\nverifyResourceLease(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): ResourceFenceCheckResult;\nrequireResourceLease(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): void;\ngetResourceLeaseFloor(key: ResourceLeaseKey): ResourceEpochFloorRecord | undefined;\nsendClientFrameWithLease(connectionId: number, frame: Uint8Array, leaseTag: GateEgressLeaseTag, delivery?: ClientFrameDelivery): boolean;\nsendClientFrameManyWithLease(connectionIds: readonly number[], frame: Uint8Array, leaseTag: GateEgressLeaseTag, delivery?: ClientFrameDelivery): boolean;\ndispatchLocalCall(frame: Uint8Array): Promise<Uint8Array>;\ndispatchLocalSend(frame: Uint8Array): MaybePromise<void>;\nmailboxMetricsSnapshot(): MailboxMetricsSnapshot;\nmetricsSnapshot(): SceneMetricsSnapshot;\n}"
       ]
     },
     {
@@ -523,6 +558,18 @@
       ]
     },
     {
+      "name": "GateEgressLeaseTag",
+      "declarations": [
+        "export interface GateEgressLeaseTag {\nreadonly lease: ResourceLeaseCredential;\nreadonly committedFactEventId?: string;\n}"
+      ]
+    },
+    {
+      "name": "GateLeaseFloorReadyReceipt",
+      "declarations": [
+        "export interface GateLeaseFloorReadyReceipt extends ResourceLeaseKey {\nreadonly authorityEra: bigint;\nreadonly minEpoch: bigint;\nreadonly activeOwnerInstance: string;\nreadonly drainedStaleOutboundCount: number;\nreadonly ready: boolean;\n}"
+      ]
+    },
+    {
       "name": "GlobalId",
       "declarations": [
         "export type GlobalId = bigint;"
@@ -538,6 +585,12 @@
       "name": "GlobalIdSystem",
       "declarations": [
         "export declare class GlobalIdSystem extends Singleton {\nConfigure(config?: GlobalIdConfig, counterSource?: GlobalIdCounterSource): void;\nstatic get Instance(): GlobalIdSystem;\nNext(): GlobalId;\nstatic OriginServerId(id: GlobalId): number;\nprotected OnDestroy(): void;\n}"
+      ]
+    },
+    {
+      "name": "HasResourceLeaseFenceCapability",
+      "declarations": [
+        "export declare function HasResourceLeaseFenceCapability(capabilities: readonly string[] | undefined): boolean;"
       ]
     },
     {
@@ -811,6 +864,12 @@
       ]
     },
     {
+      "name": "NodeCapabilitySet",
+      "declarations": [
+        "export interface NodeCapabilitySet {\nreadonly nodeId: string;\nreadonly capabilities: readonly string[];\n}"
+      ]
+    },
+    {
       "name": "OwnedTimerOptions",
       "declarations": [
         "export interface OwnedTimerOptions {\nreadonly onCancelled?: string;\n}"
@@ -897,13 +956,91 @@
     {
       "name": "ProtocolContext",
       "declarations": [
-        "export interface ProtocolContext {\nconnectionId?: number;\nactorInstanceId?: number;\nactorLocationFenceToken?: bigint;\nmsgcode?: number;\nrpcId?: number;\nrequestId?: string;\ntraceId?: string;\nspanId?: string;\ntraceSampled?: boolean;\nlogger?: Logger;\n}"
+        "export interface ProtocolContext {\nconnectionId?: number;\nactorInstanceId?: number;\nactorLocationFenceToken?: bigint;\nresourceLease?: ResourceLeaseCredential;\nmsgcode?: number;\nrpcId?: number;\nrequestId?: string;\ntraceId?: string;\nspanId?: string;\ntraceSampled?: boolean;\nlogger?: Logger;\n}"
       ]
     },
     {
       "name": "QueuedEntityRepository",
       "declarations": [
         "export interface QueuedEntityRepository<TSnapshot, TEntity> {\nLoad(key: string): Promise<VersionedEntityLoadResult<TSnapshot> | undefined>;\nEnqueue(key: string, value: TEntity): Promise<void>;\nEnqueueSnapshot(key: string, value: TSnapshot): Promise<void>;\n}"
+      ]
+    },
+    {
+      "name": "RESOURCE_LEASE_ENVELOPE_VERSION",
+      "declarations": [
+        "export declare const RESOURCE_LEASE_ENVELOPE_VERSION: 1;"
+      ]
+    },
+    {
+      "name": "RESOURCE_LEASE_FENCE_CAPABILITY",
+      "declarations": [
+        "export declare const RESOURCE_LEASE_FENCE_CAPABILITY = \"resourceLeaseFenceV1\";"
+      ]
+    },
+    {
+      "name": "RequireResourceLeaseFenceCapability",
+      "declarations": [
+        "export declare function RequireResourceLeaseFenceCapability(target: NodeCapabilitySet, role?: string): void;"
+      ]
+    },
+    {
+      "name": "ResourceEpochFenceMetricsSnapshot",
+      "declarations": [
+        "export interface ResourceEpochFenceMetricsSnapshot {\nreadonly trackedResources: number;\nreadonly trackedTenants: number;\nreadonly floorsInstalledTotal: number;\nreadonly eraAdvancesTotal: number;\nreadonly rejectedTotal: number;\n}"
+      ]
+    },
+    {
+      "name": "ResourceEpochFenceTable",
+      "declarations": [
+        "export declare class ResourceEpochFenceTable {\nInstallFloor(credential: ResourceLeaseCredential, installedAtMs?: number): ResourceEpochFloorRecord;\nAdvanceAuthorityEra(tenantId: string, newAuthorityEra: bigint): number;\nCheckFence(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): ResourceFenceCheckResult;\nRequireFence(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): void;\nGetFloor(key: ResourceLeaseKey): ResourceEpochFloorRecord | undefined;\nGetTenantAuthorityEraFloor(tenantId: string): bigint | undefined;\nMetricsSnapshot(): ResourceEpochFenceMetricsSnapshot;\nClear(): void;\n}"
+      ]
+    },
+    {
+      "name": "ResourceEpochFloorRecord",
+      "declarations": [
+        "export interface ResourceEpochFloorRecord extends ResourceLeaseKey {\nreadonly authorityEra: bigint;\nreadonly minEpoch: bigint;\nreadonly activeOwnerInstance: string;\nreadonly installedAtMs: number;\n}"
+      ]
+    },
+    {
+      "name": "ResourceFenceCheckReason",
+      "declarations": [
+        "export type ResourceFenceCheckReason = \"ok\" | \"no_floor\" | \"stale_authority_era\" | \"stale_epoch\" | \"owner_mismatch\" | \"invalid_credential\";"
+      ]
+    },
+    {
+      "name": "ResourceFenceCheckResult",
+      "declarations": [
+        "export interface ResourceFenceCheckResult {\nreadonly allowed: boolean;\nreadonly reason: ResourceFenceCheckReason;\nreadonly floor?: ResourceEpochFloorRecord;\n}"
+      ]
+    },
+    {
+      "name": "ResourceLeaseCredential",
+      "declarations": [
+        "export interface ResourceLeaseCredential extends ResourceLeaseKey {\nreadonly authorityEra: bigint;\nreadonly epoch: bigint;\nreadonly ownerInstance: string;\n}"
+      ]
+    },
+    {
+      "name": "ResourceLeaseEnvelope",
+      "declarations": [
+        "export interface ResourceLeaseEnvelope extends ResourceLeaseCredential {\nreadonly version: number;\nreadonly frame: Uint8Array;\n}"
+      ]
+    },
+    {
+      "name": "ResourceLeaseEnvelopeInput",
+      "declarations": [
+        "export interface ResourceLeaseEnvelopeInput {\nreadonly version?: number;\nreadonly tenantId?: string;\nreadonly resourceType: string;\nreadonly resourceId: string;\nreadonly authorityEra: bigint;\nreadonly epoch: bigint;\nreadonly ownerInstance: string;\nreadonly frame: Uint8Array;\n}"
+      ]
+    },
+    {
+      "name": "ResourceLeaseEnvelopeMsgCode",
+      "declarations": [
+        "export declare const ResourceLeaseEnvelopeMsgCode: 29995;"
+      ]
+    },
+    {
+      "name": "ResourceLeaseKey",
+      "declarations": [
+        "export interface ResourceLeaseKey {\nreadonly tenantId: string;\nreadonly resourceType: string;\nreadonly resourceId: string;\n}"
       ]
     },
     {
@@ -952,6 +1089,12 @@
       "name": "Scene",
       "declarations": [
         "export declare abstract class Scene extends Entity {\nprotected readonly sceneContext: SceneContext;\nconstructor(ctx: SceneContext);\nget logger(): Logger;\nget Locks(): SceneLockScope;\nget Events(): SceneEventScope;\nget Tasks(): SceneTaskScope;\nSpawnActor<T extends ActorRuntimeEntity<any[]>>(actorId: ActorId, ctor: ActorCtor<T>, ...awakeArgs: ActorAwakeArgs<T>): T;\nDespawnActor(actorId: ActorId): boolean;\n}"
+      ]
+    },
+    {
+      "name": "SceneCallOptions",
+      "declarations": [
+        "export interface SceneCallOptions {\ntimeoutMs?: number;\nresourceLease?: ResourceLeaseCredential;\n}"
       ]
     },
     {
@@ -1030,6 +1173,12 @@
       "name": "SceneRpcHandler",
       "declarations": [
         "export interface SceneRpcHandler<TScene extends EntryScene, TReq, TResp> {\nhandle(scene: TScene, request: TReq, context: ProtocolContext): MaybePromise<TResp>;\n}"
+      ]
+    },
+    {
+      "name": "SceneSendOptions",
+      "declarations": [
+        "export type SceneSendOptions = SceneCallOptions;"
       ]
     },
     {
@@ -1131,7 +1280,7 @@
     {
       "name": "SystemErrCode",
       "declarations": [
-        "export declare const SystemErrCode: {\nreadonly Success: 0;\nreadonly MalformedFrame: 1001;\nreadonly UnknownMsgCode: 1002;\nreadonly HandlerNotFound: 1003;\nreadonly DecodeFailed: 1004;\nreadonly HandlerFailed: 1005;\nreadonly SceneCallFailed: 1006;\nreadonly UnexpectedResponseCode: 1007;\nreadonly SceneNotFound: 1008;\nreadonly AmbiguousScene: 1009;\nreadonly RpcIdMismatch: 1010;\nreadonly SceneOverloaded: 1011;\nreadonly ActorLocationNotFound: 1012;\nreadonly SessionNotFound: 1013;\nreadonly ActorTransferring: 1014;\nreadonly LocationConflict: 1015;\nreadonly LocationUnavailable: 1016;\nreadonly ActorLocationFenceRejected: 1017;\n};"
+        "export declare const SystemErrCode: {\nreadonly Success: 0;\nreadonly MalformedFrame: 1001;\nreadonly UnknownMsgCode: 1002;\nreadonly HandlerNotFound: 1003;\nreadonly DecodeFailed: 1004;\nreadonly HandlerFailed: 1005;\nreadonly SceneCallFailed: 1006;\nreadonly UnexpectedResponseCode: 1007;\nreadonly SceneNotFound: 1008;\nreadonly AmbiguousScene: 1009;\nreadonly RpcIdMismatch: 1010;\nreadonly SceneOverloaded: 1011;\nreadonly ActorLocationNotFound: 1012;\nreadonly SessionNotFound: 1013;\nreadonly ActorTransferring: 1014;\nreadonly LocationConflict: 1015;\nreadonly LocationUnavailable: 1016;\nreadonly ActorLocationFenceRejected: 1017;\nreadonly ResourceLeaseFenceRejected: 1018;\nreadonly CapabilityUnsupported: 1019;\n};"
       ]
     },
     {
@@ -1309,6 +1458,12 @@
       ]
     },
     {
+      "name": "decodeResourceLeaseEnvelope",
+      "declarations": [
+        "export declare function decodeResourceLeaseEnvelope(frame: Uint8Array): ResourceLeaseEnvelope;"
+      ]
+    },
+    {
       "name": "defineEventBroadcast",
       "declarations": [
         "export declare function defineEventBroadcast<TItem, TMessage extends IMessage>(descriptor: Omit<EventBroadcastDescriptor<TItem, TMessage>, \"mode\">): EventBroadcastDescriptor<TItem, TMessage>;"
@@ -1342,6 +1497,12 @@
       "name": "encodePacket",
       "declarations": [
         "export declare function encodePacket(msgcode: number, payload: Uint8Array): Uint8Array;"
+      ]
+    },
+    {
+      "name": "encodeResourceLeaseEnvelope",
+      "declarations": [
+        "export declare function encodeResourceLeaseEnvelope(input: ResourceLeaseEnvelopeInput): Uint8Array;"
       ]
     },
     {
@@ -1490,7 +1651,7 @@
       ]
     }
   ],
-  "declarationGraphHash": "18a2e8d2e0707dd41299dcce7e264f90cef306508e74f549dc2aad2b648b5168",
+  "declarationGraphHash": "f4dab5de644b6d5a6c297af3882db45b429f41d3e8e1765a570d79fe008e9e4f",
   "declarationGraph": [
     {
       "path": "core/async.d.ts",
@@ -1570,11 +1731,11 @@
     },
     {
       "path": "core/process/ActorLocation.d.ts",
-      "declaration": "import type { SceneConfig } from \"./types\";\nexport declare const ActorLocationEnvelopeMsgCode: 29999;\nexport declare const ActorLocationEnvelopeHeaderBytes: 22;\nexport declare const ActorLocationBatchEnvelopeMsgCode: 29997;\nexport interface ActorLocationTarget {\ninstanceId: number;\nscene: SceneConfig;\nfenceToken?: bigint;\n}\nexport interface ActorLocationEnvelope {\ninstanceId: number;\nframe: Uint8Array;\nrpcId?: number;\nfenceToken?: bigint;\n}\nexport interface ActorLocationBatchEntry {\nreadonly instanceId: number;\nreadonly frame: Uint8Array;\nreadonly fenceToken?: bigint;\n}\nexport declare class ActorLocationDirectory {\nprivate readonly targetsByConnection;\nbindConnection(connectionId: number, target: ActorLocationTarget): void;\nunbindConnection(connectionId: number): void;\nresolveConnection(connectionId: number): ActorLocationTarget | undefined;\n}\nexport declare function encodeActorLocationEnvelope(envelope: ActorLocationEnvelope): Uint8Array;\nexport declare function decodeActorLocationEnvelope(frame: Uint8Array): ActorLocationEnvelope;\nexport declare function readActorLocationInstanceId(frame: Uint8Array): number;\nexport declare function encodeActorLocationBatchEnvelope(entries: readonly ActorLocationBatchEntry[]): Uint8Array;\nexport declare function forEachActorLocationBatchEntry(batch: Uint8Array, visit: (entry: ActorLocationBatchEntry) => void): void;\nexport declare function extractFrameRpcId(frame: Uint8Array): number | undefined;\nexport declare function rewriteFrameRpcId(frame: Uint8Array, rpcId: number): Uint8Array;"
+      "declaration": "import type { SceneConfig } from \"./types\";\nimport type { ResourceLeaseCredential } from \"./ResourceLeaseFence\";\nexport declare const ActorLocationEnvelopeMsgCode: 29999;\nexport declare const ActorLocationEnvelopeHeaderBytes: 22;\nexport declare const ActorLocationBatchEnvelopeMsgCode: 29997;\nexport interface ActorLocationTarget {\ninstanceId: number;\nscene: SceneConfig;\nfenceToken?: bigint;\nresourceLease?: ResourceLeaseCredential;\n}\nexport interface ActorLocationEnvelope {\ninstanceId: number;\nframe: Uint8Array;\nrpcId?: number;\nfenceToken?: bigint;\n}\nexport interface ActorLocationBatchEntry {\nreadonly instanceId: number;\nreadonly frame: Uint8Array;\nreadonly fenceToken?: bigint;\n}\nexport declare class ActorLocationDirectory {\nprivate readonly targetsByConnection;\nbindConnection(connectionId: number, target: ActorLocationTarget): void;\nunbindConnection(connectionId: number): void;\nresolveConnection(connectionId: number): ActorLocationTarget | undefined;\n}\nexport declare function encodeActorLocationEnvelope(envelope: ActorLocationEnvelope): Uint8Array;\nexport declare function decodeActorLocationEnvelope(frame: Uint8Array): ActorLocationEnvelope;\nexport declare function readActorLocationInstanceId(frame: Uint8Array): number;\nexport declare function encodeActorLocationBatchEnvelope(entries: readonly ActorLocationBatchEntry[]): Uint8Array;\nexport declare function forEachActorLocationBatchEntry(batch: Uint8Array, visit: (entry: ActorLocationBatchEntry) => void): void;\nexport declare function extractFrameRpcId(frame: Uint8Array): number | undefined;\nexport declare function rewriteFrameRpcId(frame: Uint8Array, rpcId: number): Uint8Array;"
     },
     {
       "path": "core/process/EntryScene.d.ts",
-      "declaration": "import { EntrySceneConnections } from \"./EntrySceneConnections\";\nimport { type AnyMessageDescriptor, type IMessage, type MessageDescriptor } from \"../protocol/message\";\nimport { type MaybePromise } from \"../async\";\nimport { ProtocolContext, ProtocolRegistry } from \"../protocol/registry\";\nimport { AnyRpcDescriptor } from \"../protocol/rpc\";\nimport { Scene } from \"../runtime/entities\";\nimport { Session } from \"../runtime/Session\";\nimport { ActorUnit } from \"../runtime/Unit\";\nimport type { ActorAwakeArgs, ActorCtor, SceneCtor } from \"../runtime/types\";\nimport { SceneCallContext } from \"./context\";\nimport { SceneMessageHelper } from \"./SceneMessageHelper\";\nimport { ActorLocationDirectory } from \"./ActorLocation\";\nimport type { Logger } from \"../logging/Logger\";\nimport type { CustomMetricSnapshot, MailboxMetricsSnapshot, RuntimeEntrySceneConfig, SceneConfig, SceneMailboxType, SceneMetricsSnapshot, SceneUpdateResult } from \"./types\";\ntype ClientFrameDelivery = \"reliable\" | \"latest\";\ntype QueuedEvent = {\nkind: \"http\";\ncontrolPending: boolean;\nrequestId: number;\npayload: Uint8Array;\nqueuedAtMs: number;\n} | {\nkind: \"frame\";\ncontrolPending: boolean;\nconnectionId: number;\nframe: Uint8Array;\nqueuedAtMs: number;\n} | {\nkind: \"disconnect\";\ncontrolPending: boolean;\nconnectionId: number;\nqueuedAtMs: number;\n};\ninterface MailboxTask<T = unknown> {\nrun?: () => MaybePromise<T>;\nresolve?: (value: T | PromiseLike<T>) => void;\nreject?: (reason?: unknown) => void;\noneWay?: boolean;\nreleaseAdmission?: () => void;\n}\ninterface QueuedActorFrame {\nreadonly frame: Uint8Array;\nreadonly context: ProtocolContext;\nreadonly msgcode: number;\nreadonly rpcDescriptor?: AnyRpcDescriptor;\nreadonly messageDescriptor?: AnyMessageDescriptor;\nresolve?: (value: Uint8Array | undefined) => void;\n}\ninterface ActorTransferBuffer {\nreadonly frames: QueuedActorFrame[];\nbytes: number;\nreadonly expiresAtMs: number;\nexpired: boolean;\n}\nexport declare abstract class EntryScene extends Scene {\n#private;\nprotected readonly config: RuntimeEntrySceneConfig;\nprivate static readonly MAX_RECYCLED_MAILBOX_TASKS;\nprivate static readonly MAX_UNORDERED_IN_FLIGHT;\nprivate static readonly MAX_CONSECUTIVE_DATA_INGRESS;\nprivate static readonly MAX_TRANSFER_FRAMES_PER_CONNECTION;\nprivate static readonly MAX_TRANSFER_BYTES_PER_CONNECTION;\nprivate static readonly MAX_TRANSFER_WAIT_MS;\nprivate static readonly LATEST_ACTOR_FORWARD_WINDOW_MS;\nprotected readonly registry: ProtocolRegistry;\nprotected readonly ctx: SceneCallContext;\nreadonly scenes: SceneMessageHelper;\nprotected readonly actorLocations: ActorLocationDirectory;\nprotected readonly mailbox: SceneMailboxType;\nconstructor(config: RuntimeEntrySceneConfig, knownRpcs?: readonly AnyRpcDescriptor[], knownMessages?: readonly AnyMessageDescriptor[]);\n__initializeRuntime(): void;\n__mailboxType(): SceneMailboxType;\nprotected createSession(connectionId: number): Session<any[]>;\nprotected addSession<T extends Session<any[]>>(connectionId: number, ctor: ActorCtor<T>, ...awakeArgs: ActorAwakeArgs<T>): T;\nprotected getSession<T extends Session<any[]> = Session<any[]>>(connectionId: number): T | undefined;\nprotected getSessions<T extends Session<any[]> = Session<any[]>>(): readonly T[];\nprivate getOrCreateSession;\nprivate requireSessionComponent;\nget self(): SceneConfig;\nget logger(): Logger;\nstartupMessage(): string;\nprotected onStart(): MaybePromise<void>;\nprotected onClientReceive(_connectionId: number): void;\nprotected consumeClientControlFrame(_connectionId: number, _frame: Uint8Array): boolean;\nprotected onClientSendQueued(_connectionIds: readonly number[]): void;\nprotected onClientLatestFrameQueued(_connectionIds: readonly number[]): void;\nprotected actorTransferMetricSnapshot(): CustomMetricSnapshot;\nprotected actorLatestForwardMetricSnapshot(): CustomMetricSnapshot;\nprotected beginActorTransfer(connectionId: number): void;\nprotected finishActorTransfer(connectionId: number): void;\nprotected cancelActorTransfer(connectionId: number): void;\nprotected onReady(): MaybePromise<void>;\nprotected onStop(): MaybePromise<void>;\n__startLifecycle(): Promise<void>;\n__readyLifecycle(): Promise<void>;\n__stopLifecycle(): Promise<void>;\nprivate stopLifecycle;\n__disposeRuntime(): void;\n__dispose(): void;\nprivate discardQueuedWork;\npushHostFrame(connectionId: number, frame: Uint8Array): void;\npushHostControlFrame(connectionId: number, frame: Uint8Array): void;\npushHostDisconnect(connectionId: number): void;\npushHostHttpRequest(requestId: number, payload: Uint8Array): void;\nprivate enqueueIngress;\nupdate(maxFrames?: number, includeMetrics?: boolean): SceneUpdateResult;\n__pumpMailbox(maxFrames?: number): number;\n__completeUpdate(startedAt: number, includeMetrics?: boolean): SceneUpdateResult;\n__canCommitHotfix(): boolean;\nprotected registerHandlers(): void;\nprivate childSceneId;\nSpawnChildScene<T extends Scene>(localId: string, ctor: SceneCtor<T>): T;\nDespawnChildScene(localId: string): boolean;\nRunLocalActorMailbox<TActor extends ActorUnit<any[]>, TResult>(actor: TActor, body: (current: TActor) => MaybePromise<TResult>): MaybePromise<TResult>;\nprotected onDisconnect(_connectionId: number): MaybePromise<void>;\nprotected disconnectClient(connectionId: number): void;\nprotected sendClient<TMessage extends IMessage>(connectionId: number, descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprotected sendClientMany<TMessage extends IMessage>(connectionIds: readonly number[], descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprivate sendClientFrame;\nprotected sendClientFrameMany(connectionIds: readonly number[], frame: Uint8Array, delivery?: ClientFrameDelivery): void;\ndispatchLocalCall(frame: Uint8Array): Promise<Uint8Array>;\ndispatchLocalSend(frame: Uint8Array): MaybePromise<void>;\nprivate admitLocalMailboxCall;\nmailboxMetricsSnapshot(): MailboxMetricsSnapshot;\nmetricsSnapshot(): SceneMetricsSnapshot;\nprivate drainOutbound;\nprivate drainCloses;\nprivate outboundQueue;\nprivate get ingressLength();\nprivate dequeueIngress;\nprivate completeUpdate;\nprivate drainOrdered;\nprivate drainUnordered;\nprivate dispatchMailbox;\nprivate dispatchMailboxVoid;\nprivate runMailboxTask;\nprivate finishMailboxTask;\nprivate enqueueMailboxTask;\nprivate dequeueMailboxTask;\nprivate recycleMailboxTask;\nprivate executeMailboxTask;\nprivate requireMailboxAlive;\nprivate mailboxTaskLength;\nprivate releaseControlIngress;\nprivate processIngress;\nprivate handleIngressFailure;\nprivate enqueueResponse;\nprivate handleFrame;\nprivate routeOrHandleFrame;\nprivate dispatchActorLocationFrame;\nprivate dispatchActorLocationBatch;\nprivate queueLatestActorLocationFrame;\nprivate flushLatestActorLocationFrames;\nprivate dropLatestActorLocationFrames;\nprivate tryReserveTransferFrame;\nprivate expireActorTransfers;\nprivate completeHandler;\nprivate recordProtocolOutcome;\nprivate registerDecoratedRpcHandlers;\nprivate registerDecoratedMessageHandlers;\nprivate registerExternalRpcHandlers;\nprivate registerExternalMessageHandlers;\nprivate registerSessionRpcHandlers;\nprivate registerSessionMessageHandlers;\nprivate registerUnitRpcHandlers;\nprivate registerUnitMessageHandlers;\nprivate requireActorLocationFence;\nprivate registerHttpHandlers;\nprivate processHttpRequest;\nprivate finishHttp;\nprivate failHttp;\nprivate replyHttp;\nprivate claimRpcHandler;\nprivate claimMessageHandler;\n}\nexport interface EntrySceneInternals {\nreadonly actorRegistry: ProtocolRegistry;\nreadonly controlIngress: readonly (QueuedEvent | undefined)[];\nreadonly dataIngress: readonly (QueuedEvent | undefined)[];\nreadonly recycledMailboxTasks: readonly MailboxTask[];\nreadonly connections: EntrySceneConnections;\nreadonly actorTransferBuffers: ReadonlyMap<number, ActorTransferBuffer>;\nreadonly unorderedTasks: ReadonlySet<Promise<void>>;\nreadonly orderedTask: Promise<void> | undefined;\nreadonly mailboxTasks: readonly (MailboxTask | undefined)[];\n}\nexport declare function entrySceneInternals(scene: EntryScene): EntrySceneInternals;\nexport type EntrySceneCtor = new (config: RuntimeEntrySceneConfig) => EntryScene;\nexport {};"
+      "declaration": "import { EntrySceneConnections } from \"./EntrySceneConnections\";\nimport { type AnyMessageDescriptor, type IMessage, type MessageDescriptor } from \"../protocol/message\";\nimport { type MaybePromise } from \"../async\";\nimport { ProtocolContext, ProtocolRegistry } from \"../protocol/registry\";\nimport { AnyRpcDescriptor } from \"../protocol/rpc\";\nimport { Scene } from \"../runtime/entities\";\nimport { Session } from \"../runtime/Session\";\nimport { ActorUnit } from \"../runtime/Unit\";\nimport type { ActorAwakeArgs, ActorCtor, SceneCtor } from \"../runtime/types\";\nimport { SceneCallContext } from \"./context\";\nimport { ResourceEpochFenceTable, type GateEgressLeaseTag, type GateLeaseFloorReadyReceipt, type ResourceEpochFloorRecord, type ResourceFenceCheckResult, type ResourceLeaseCredential, type ResourceLeaseKey } from \"./ResourceLeaseFence\";\nimport { SceneMessageHelper } from \"./SceneMessageHelper\";\nimport { ActorLocationDirectory } from \"./ActorLocation\";\nimport type { Logger } from \"../logging/Logger\";\nimport type { CustomMetricSnapshot, MailboxMetricsSnapshot, RuntimeEntrySceneConfig, SceneConfig, SceneMailboxType, SceneMetricsSnapshot, SceneUpdateResult } from \"./types\";\ntype ClientFrameDelivery = \"reliable\" | \"latest\";\ntype QueuedEvent = {\nkind: \"http\";\ncontrolPending: boolean;\nrequestId: number;\npayload: Uint8Array;\nqueuedAtMs: number;\n} | {\nkind: \"frame\";\ncontrolPending: boolean;\nconnectionId: number;\nframe: Uint8Array;\nqueuedAtMs: number;\n} | {\nkind: \"disconnect\";\ncontrolPending: boolean;\nconnectionId: number;\nqueuedAtMs: number;\n};\ninterface MailboxTask<T = unknown> {\nrun?: () => MaybePromise<T>;\nresolve?: (value: T | PromiseLike<T>) => void;\nreject?: (reason?: unknown) => void;\noneWay?: boolean;\nreleaseAdmission?: () => void;\n}\ninterface QueuedActorFrame {\nreadonly frame: Uint8Array;\nreadonly context: ProtocolContext;\nreadonly msgcode: number;\nreadonly rpcDescriptor?: AnyRpcDescriptor;\nreadonly messageDescriptor?: AnyMessageDescriptor;\nresolve?: (value: Uint8Array | undefined) => void;\n}\ninterface ActorTransferBuffer {\nreadonly frames: QueuedActorFrame[];\nbytes: number;\nreadonly expiresAtMs: number;\nexpired: boolean;\n}\nexport declare abstract class EntryScene extends Scene {\n#private;\nprotected readonly config: RuntimeEntrySceneConfig;\nprivate static readonly MAX_RECYCLED_MAILBOX_TASKS;\nprivate static readonly MAX_UNORDERED_IN_FLIGHT;\nprivate static readonly MAX_CONSECUTIVE_DATA_INGRESS;\nprivate static readonly MAX_TRANSFER_FRAMES_PER_CONNECTION;\nprivate static readonly MAX_TRANSFER_BYTES_PER_CONNECTION;\nprivate static readonly MAX_TRANSFER_WAIT_MS;\nprivate static readonly LATEST_ACTOR_FORWARD_WINDOW_MS;\nprivate static readonly MAX_DELIVERED_COMMITTED_FACT_IDS;\nprotected readonly registry: ProtocolRegistry;\nprotected readonly ctx: SceneCallContext;\nreadonly scenes: SceneMessageHelper;\nprotected readonly actorLocations: ActorLocationDirectory;\nprotected readonly mailbox: SceneMailboxType;\nconstructor(config: RuntimeEntrySceneConfig, knownRpcs?: readonly AnyRpcDescriptor[], knownMessages?: readonly AnyMessageDescriptor[]);\n__initializeRuntime(): void;\n__mailboxType(): SceneMailboxType;\nprotected createSession(connectionId: number): Session<any[]>;\nprotected addSession<T extends Session<any[]>>(connectionId: number, ctor: ActorCtor<T>, ...awakeArgs: ActorAwakeArgs<T>): T;\nprotected getSession<T extends Session<any[]> = Session<any[]>>(connectionId: number): T | undefined;\nprotected getSessions<T extends Session<any[]> = Session<any[]>>(): readonly T[];\nprivate getOrCreateSession;\nprivate requireSessionComponent;\nget self(): SceneConfig;\nget logger(): Logger;\nstartupMessage(): string;\nprotected onStart(): MaybePromise<void>;\nprotected onClientReceive(_connectionId: number): void;\nprotected consumeClientControlFrame(_connectionId: number, _frame: Uint8Array): boolean;\nprotected onClientSendQueued(_connectionIds: readonly number[]): void;\nprotected onClientLatestFrameQueued(_connectionIds: readonly number[]): void;\nprotected actorTransferMetricSnapshot(): CustomMetricSnapshot;\nprotected actorLatestForwardMetricSnapshot(): CustomMetricSnapshot;\nprotected beginActorTransfer(connectionId: number): void;\nprotected finishActorTransfer(connectionId: number): void;\nprotected cancelActorTransfer(connectionId: number): void;\nprotected onReady(): MaybePromise<void>;\nprotected onStop(): MaybePromise<void>;\n__startLifecycle(): Promise<void>;\n__readyLifecycle(): Promise<void>;\n__stopLifecycle(): Promise<void>;\nprivate stopLifecycle;\n__disposeRuntime(): void;\n__dispose(): void;\nprivate discardQueuedWork;\npushHostFrame(connectionId: number, frame: Uint8Array): void;\npushHostControlFrame(connectionId: number, frame: Uint8Array): void;\npushHostDisconnect(connectionId: number): void;\npushHostHttpRequest(requestId: number, payload: Uint8Array): void;\nprivate enqueueIngress;\nupdate(maxFrames?: number, includeMetrics?: boolean): SceneUpdateResult;\n__pumpMailbox(maxFrames?: number): number;\n__completeUpdate(startedAt: number, includeMetrics?: boolean): SceneUpdateResult;\n__canCommitHotfix(): boolean;\nprotected registerHandlers(): void;\nprivate childSceneId;\nSpawnChildScene<T extends Scene>(localId: string, ctor: SceneCtor<T>): T;\nDespawnChildScene(localId: string): boolean;\nRunLocalActorMailbox<TActor extends ActorUnit<any[]>, TResult>(actor: TActor, body: (current: TActor) => MaybePromise<TResult>): MaybePromise<TResult>;\nprotected onDisconnect(_connectionId: number): MaybePromise<void>;\nprotected disconnectClient(connectionId: number): void;\nprotected sendClient<TMessage extends IMessage>(connectionId: number, descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprotected sendClientMany<TMessage extends IMessage>(connectionIds: readonly number[], descriptor: MessageDescriptor<TMessage>, message: TMessage): void;\nprivate sendClientFrame;\nprotected sendClientFrameMany(connectionIds: readonly number[], frame: Uint8Array, delivery?: ClientFrameDelivery): void;\ngetRuntimeCapabilities(): readonly string[];\nhasRuntimeCapability(capability: string): boolean;\nsetRuntimeCapabilities(capabilities: readonly string[]): void;\nprotected get resourceLeaseFences(): ResourceEpochFenceTable;\ninstallGateLeaseFloor(credential: ResourceLeaseCredential, nowMs?: number): GateLeaseFloorReadyReceipt;\nadvanceResourceAuthorityEra(tenantId: string, newAuthorityEra: bigint): number;\nverifyResourceLease(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): ResourceFenceCheckResult;\nrequireResourceLease(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): void;\ngetResourceLeaseFloor(key: ResourceLeaseKey): ResourceEpochFloorRecord | undefined;\nsendClientFrameWithLease(connectionId: number, frame: Uint8Array, leaseTag: GateEgressLeaseTag, delivery?: ClientFrameDelivery): boolean;\nsendClientFrameManyWithLease(connectionIds: readonly number[], frame: Uint8Array, leaseTag: GateEgressLeaseTag, delivery?: ClientFrameDelivery): boolean;\ndispatchLocalCall(frame: Uint8Array): Promise<Uint8Array>;\ndispatchLocalSend(frame: Uint8Array): MaybePromise<void>;\nprivate admitLocalMailboxCall;\nmailboxMetricsSnapshot(): MailboxMetricsSnapshot;\nmetricsSnapshot(): SceneMetricsSnapshot;\nprivate drainOutbound;\nprivate drainCloses;\nprivate outboundQueue;\nprivate get ingressLength();\nprivate dequeueIngress;\nprivate completeUpdate;\nprivate drainOrdered;\nprivate drainUnordered;\nprivate dispatchMailbox;\nprivate dispatchMailboxVoid;\nprivate runMailboxTask;\nprivate finishMailboxTask;\nprivate enqueueMailboxTask;\nprivate dequeueMailboxTask;\nprivate recycleMailboxTask;\nprivate executeMailboxTask;\nprivate requireMailboxAlive;\nprivate mailboxTaskLength;\nprivate releaseControlIngress;\nprivate processIngress;\nprivate handleIngressFailure;\nprivate enqueueResponse;\nprivate handleFrame;\nprivate routeOrHandleFrame;\nprivate dispatchActorLocationFrame;\nprivate dispatchActorLocationBatch;\nprivate queueLatestActorLocationFrame;\nprivate flushLatestActorLocationFrames;\nprivate dropLatestActorLocationFrames;\nprivate tryReserveTransferFrame;\nprivate expireActorTransfers;\nprivate completeHandler;\nprivate recordProtocolOutcome;\nprivate registerDecoratedRpcHandlers;\nprivate registerDecoratedMessageHandlers;\nprivate registerExternalRpcHandlers;\nprivate registerExternalMessageHandlers;\nprivate registerSessionRpcHandlers;\nprivate registerSessionMessageHandlers;\nprivate registerUnitRpcHandlers;\nprivate registerUnitMessageHandlers;\nprivate requireActorLocationFence;\nprivate requireActorResourceLeaseFence;\nprivate requireResourceLeaseFenceCapability;\nprivate recordDeliveredCommittedFactId;\nprivate purgeStaleOutboundForResource;\nprivate purgeStaleOutboundForTenantEra;\nprivate filterOutboundByLeaseFence;\nprivate tryEarlyRejectResourceLease;\nprivate rejectResourceLeaseOuter;\nprivate buildResourceLeaseErrorResponse;\nprivate registerHttpHandlers;\nprivate processHttpRequest;\nprivate finishHttp;\nprivate failHttp;\nprivate replyHttp;\nprivate claimRpcHandler;\nprivate claimMessageHandler;\n}\nexport interface EntrySceneInternals {\nreadonly actorRegistry: ProtocolRegistry;\nreadonly controlIngress: readonly (QueuedEvent | undefined)[];\nreadonly dataIngress: readonly (QueuedEvent | undefined)[];\nreadonly recycledMailboxTasks: readonly MailboxTask[];\nreadonly connections: EntrySceneConnections;\nreadonly actorTransferBuffers: ReadonlyMap<number, ActorTransferBuffer>;\nreadonly unorderedTasks: ReadonlySet<Promise<void>>;\nreadonly orderedTask: Promise<void> | undefined;\nreadonly mailboxTasks: readonly (MailboxTask | undefined)[];\n}\nexport declare function entrySceneInternals(scene: EntryScene): EntrySceneInternals;\nexport type EntrySceneCtor = new (config: RuntimeEntrySceneConfig) => EntryScene;\nexport {};"
     },
     {
       "path": "core/process/EntrySceneConnections.d.ts",
@@ -1586,11 +1747,15 @@
     },
     {
       "path": "core/process/InternalFrameProtocol.d.ts",
-      "declaration": "export declare const InternalFrameMsgCode: Readonly<{\nreadonly Trace: 29996;\nreadonly ActorLocationBatch: 29997;\nreadonly ActorLocation: 29999;\n}>;\nexport declare const ActorLocationEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly instanceIdOffset: 2;\nreadonly rpcIdOffset: 10;\nreadonly fenceTokenOffset: 14;\nreadonly headerBytes: 22;\n}>;\nexport declare const ActorLocationBatchEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly countOffset: 2;\nreadonly headerBytes: 6;\nreadonly entry: Readonly<{\ninstanceIdOffset: 0;\nfenceTokenOffset: 8;\nframeLengthOffset: 16;\nheaderBytes: 20;\n}>;\n}>;\nexport declare const TraceEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly traceIdOffset: 2;\nreadonly spanIdOffset: 18;\nreadonly flagsOffset: 26;\nreadonly headerBytes: 27;\n}>;"
+      "declaration": "export declare const InternalFrameMsgCode: Readonly<{\nreadonly ResourceLease: 29995;\nreadonly Trace: 29996;\nreadonly ActorLocationBatch: 29997;\nreadonly ActorLocation: 29999;\n}>;\nexport declare const ActorLocationEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly instanceIdOffset: 2;\nreadonly rpcIdOffset: 10;\nreadonly fenceTokenOffset: 14;\nreadonly headerBytes: 22;\n}>;\nexport declare const ActorLocationBatchEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly countOffset: 2;\nreadonly headerBytes: 6;\nreadonly entry: Readonly<{\ninstanceIdOffset: 0;\nfenceTokenOffset: 8;\nframeLengthOffset: 16;\nheaderBytes: 20;\n}>;\n}>;\nexport declare const TraceEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly traceIdOffset: 2;\nreadonly spanIdOffset: 18;\nreadonly flagsOffset: 26;\nreadonly headerBytes: 27;\n}>;\nexport declare const ResourceLeaseEnvelopeLayout: Readonly<{\nreadonly msgCodeOffset: 0;\nreadonly versionOffset: 2;\nreadonly flagsOffset: 3;\nreadonly authorityEraOffset: 4;\nreadonly epochOffset: 12;\nreadonly tenantIdLengthOffset: 20;\nreadonly resourceTypeLengthOffset: 22;\nreadonly resourceIdLengthOffset: 24;\nreadonly ownerInstanceLengthOffset: 26;\nreadonly fixedHeaderBytes: 28;\nreadonly currentVersion: 1;\n}>;"
     },
     {
       "path": "core/process/ProcessRuntimeInfo.d.ts",
       "declaration": "import { Singleton } from \"../runtime/Singleton\";\nexport type ProcessEnvironment = \"development\" | \"test\" | \"staging\" | \"production\";\nexport interface ProcessRuntimeInfoInput {\nreadonly name: string;\nreadonly environment?: ProcessEnvironment;\n}\nexport declare class ProcessRuntimeInfo extends Singleton {\nprivate processName;\nprivate environment;\nprivate installed;\nstatic get Instance(): ProcessRuntimeInfo;\nget Name(): string;\nget Environment(): ProcessEnvironment;\nget IsProduction(): boolean;\n__install(input: ProcessRuntimeInfoInput, token?: symbol): void;\n}\nexport declare function InitializeProcessRuntimeInfo(input: ProcessRuntimeInfoInput): void;"
+    },
+    {
+      "path": "core/process/ResourceLeaseFence.d.ts",
+      "declaration": "export declare const RESOURCE_LEASE_FENCE_CAPABILITY = \"resourceLeaseFenceV1\";\nexport declare const ResourceLeaseEnvelopeMsgCode: 29995;\nexport declare const RESOURCE_LEASE_ENVELOPE_VERSION: 1;\nexport interface ResourceLeaseKey {\nreadonly tenantId: string;\nreadonly resourceType: string;\nreadonly resourceId: string;\n}\nexport interface ResourceLeaseCredential extends ResourceLeaseKey {\nreadonly authorityEra: bigint;\nreadonly epoch: bigint;\nreadonly ownerInstance: string;\n}\nexport interface ResourceLeaseEnvelope extends ResourceLeaseCredential {\nreadonly version: number;\nreadonly frame: Uint8Array;\n}\nexport interface ResourceLeaseEnvelopeInput {\nreadonly version?: number;\nreadonly tenantId?: string;\nreadonly resourceType: string;\nreadonly resourceId: string;\nreadonly authorityEra: bigint;\nreadonly epoch: bigint;\nreadonly ownerInstance: string;\nreadonly frame: Uint8Array;\n}\nexport interface ResourceEpochFloorRecord extends ResourceLeaseKey {\nreadonly authorityEra: bigint;\nreadonly minEpoch: bigint;\nreadonly activeOwnerInstance: string;\nreadonly installedAtMs: number;\n}\nexport type ResourceFenceCheckReason = \"ok\" | \"no_floor\" | \"stale_authority_era\" | \"stale_epoch\" | \"owner_mismatch\" | \"invalid_credential\";\nexport interface ResourceFenceCheckResult {\nreadonly allowed: boolean;\nreadonly reason: ResourceFenceCheckReason;\nreadonly floor?: ResourceEpochFloorRecord;\n}\nexport interface NodeCapabilitySet {\nreadonly nodeId: string;\nreadonly capabilities: readonly string[];\n}\nexport interface GateEgressLeaseTag {\nreadonly lease: ResourceLeaseCredential;\nreadonly committedFactEventId?: string;\n}\nexport interface GateLeaseFloorReadyReceipt extends ResourceLeaseKey {\nreadonly authorityEra: bigint;\nreadonly minEpoch: bigint;\nreadonly activeOwnerInstance: string;\nreadonly drainedStaleOutboundCount: number;\nreadonly ready: boolean;\n}\nexport interface ResourceEpochFenceMetricsSnapshot {\nreadonly trackedResources: number;\nreadonly trackedTenants: number;\nreadonly floorsInstalledTotal: number;\nreadonly eraAdvancesTotal: number;\nreadonly rejectedTotal: number;\n}\nexport declare function CompareResourceLeaseEpoch(leftEra: bigint, leftEpoch: bigint, rightEra: bigint, rightEpoch: bigint): -1 | 0 | 1;\nexport declare function HasResourceLeaseFenceCapability(capabilities: readonly string[] | undefined): boolean;\nexport declare function RequireResourceLeaseFenceCapability(target: NodeCapabilitySet, role?: string): void;\nexport declare function encodeResourceLeaseEnvelope(input: ResourceLeaseEnvelopeInput): Uint8Array;\nexport declare function decodeResourceLeaseEnvelope(frame: Uint8Array): ResourceLeaseEnvelope;\nexport declare class ResourceEpochFenceTable {\nprivate readonly floors;\nprivate readonly tenantEraFloors;\nprivate floorsInstalledTotal;\nprivate eraAdvancesTotal;\nprivate rejectedTotal;\nInstallFloor(credential: ResourceLeaseCredential, installedAtMs?: number): ResourceEpochFloorRecord;\nAdvanceAuthorityEra(tenantId: string, newAuthorityEra: bigint): number;\nCheckFence(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): ResourceFenceCheckResult;\nRequireFence(credential: ResourceLeaseCredential, options?: {\nreadonly requireInstalledFloor?: boolean;\n}): void;\nGetFloor(key: ResourceLeaseKey): ResourceEpochFloorRecord | undefined;\nGetTenantAuthorityEraFloor(tenantId: string): bigint | undefined;\nMetricsSnapshot(): ResourceEpochFenceMetricsSnapshot;\nClear(): void;\n}"
     },
     {
       "path": "core/process/SceneMessageHelper.d.ts",
@@ -1602,7 +1767,7 @@
     },
     {
       "path": "core/process/context.d.ts",
-      "declaration": "import { type MaybePromise } from \"../async\";\nimport type { IMessage, IRequest, IResponse, MessageDescriptor } from \"../protocol/message\";\nimport type { RpcDescriptor } from \"../protocol/rpc\";\nimport { type LatencyRecorder } from \"../metrics/latency\";\nimport type { LocalSceneRouter, RuntimeEntrySceneConfig, SceneConfig } from \"./types\";\nimport { type ActorLocationTarget } from \"./ActorLocation\";\nimport { Logger } from \"../logging/Logger\";\nexport interface SceneCallOptions {\ntimeoutMs?: number;\n}\nexport type SceneSendOptions = SceneCallOptions;\nexport declare class SceneCallContext {\nprivate readonly config;\nprivate readonly localRouter;\nprivate readonly latencies?;\nprivate nextRpcId;\nprivate readonly inFlightRpcIds;\nreadonly logger: Logger;\nconstructor(config: RuntimeEntrySceneConfig, localRouter: LocalSceneRouter, latencies?: LatencyRecorder | undefined);\nget self(): SceneConfig;\nget knownScenes(): readonly SceneConfig[];\nref(nameOrType: string): SceneConfig | undefined;\nrefs(sceneType: string): SceneConfig[];\ncall<TReq extends IRequest, TResp extends IResponse>(target: SceneConfig, descriptor: RpcDescriptor<TReq, TResp>, request: TReq, options?: SceneCallOptions): Promise<TResp>;\ncallActor<TReq extends IRequest, TResp extends IResponse>(target: ActorLocationTarget, descriptor: RpcDescriptor<TReq, TResp>, request: TReq, options?: SceneCallOptions): Promise<TResp>;\ncallActorFrame(target: ActorLocationTarget, frame: Uint8Array, expectedResponseCode: number, options?: SceneCallOptions): Promise<Uint8Array>;\nprivate decodeRpcResponse;\ncallFrame(target: SceneConfig, frame: Uint8Array, options?: SceneCallOptions): Promise<Uint8Array>;\nsend<TMessage extends IMessage>(target: SceneConfig, descriptor: MessageDescriptor<TMessage>, message: TMessage, options?: SceneSendOptions): MaybePromise<void>;\nsendActor<TMessage extends IMessage>(target: ActorLocationTarget, descriptor: MessageDescriptor<TMessage>, message: TMessage, options?: SceneSendOptions): MaybePromise<void>;\nsendFrame(target: SceneConfig, frame: Uint8Array, options?: SceneSendOptions): MaybePromise<void>;\nprivate reserveRpcId;\n}"
+      "declaration": "import { type MaybePromise } from \"../async\";\nimport type { IMessage, IRequest, IResponse, MessageDescriptor } from \"../protocol/message\";\nimport type { RpcDescriptor } from \"../protocol/rpc\";\nimport { type LatencyRecorder } from \"../metrics/latency\";\nimport type { LocalSceneRouter, RuntimeEntrySceneConfig, SceneConfig } from \"./types\";\nimport { type ActorLocationTarget } from \"./ActorLocation\";\nimport { Logger } from \"../logging/Logger\";\nimport { type ResourceLeaseCredential } from \"./ResourceLeaseFence\";\nexport interface SceneCallOptions {\ntimeoutMs?: number;\nresourceLease?: ResourceLeaseCredential;\n}\nexport type SceneSendOptions = SceneCallOptions;\nexport declare class SceneCallContext {\nprivate readonly config;\nprivate readonly localRouter;\nprivate readonly latencies?;\nprivate nextRpcId;\nprivate readonly inFlightRpcIds;\nreadonly logger: Logger;\nconstructor(config: RuntimeEntrySceneConfig, localRouter: LocalSceneRouter, latencies?: LatencyRecorder | undefined);\nget self(): SceneConfig;\nget knownScenes(): readonly SceneConfig[];\nref(nameOrType: string): SceneConfig | undefined;\nrefs(sceneType: string): SceneConfig[];\ncall<TReq extends IRequest, TResp extends IResponse>(target: SceneConfig, descriptor: RpcDescriptor<TReq, TResp>, request: TReq, options?: SceneCallOptions): Promise<TResp>;\ncallActor<TReq extends IRequest, TResp extends IResponse>(target: ActorLocationTarget, descriptor: RpcDescriptor<TReq, TResp>, request: TReq, options?: SceneCallOptions): Promise<TResp>;\ncallActorFrame(target: ActorLocationTarget, frame: Uint8Array, expectedResponseCode: number, options?: SceneCallOptions): Promise<Uint8Array>;\nprivate decodeRpcResponse;\ncallFrame(target: SceneConfig, frame: Uint8Array, options?: SceneCallOptions): Promise<Uint8Array>;\nsend<TMessage extends IMessage>(target: SceneConfig, descriptor: MessageDescriptor<TMessage>, message: TMessage, options?: SceneSendOptions): MaybePromise<void>;\nsendActor<TMessage extends IMessage>(target: ActorLocationTarget, descriptor: MessageDescriptor<TMessage>, message: TMessage, options?: SceneSendOptions): MaybePromise<void>;\nsendFrame(target: SceneConfig, frame: Uint8Array, options?: SceneSendOptions): MaybePromise<void>;\nprivate reserveRpcId;\n}"
     },
     {
       "path": "core/process/httpHandlers.d.ts",
@@ -1634,7 +1799,7 @@
     },
     {
       "path": "core/protocol/SystemErrCode.d.ts",
-      "declaration": "export declare const SystemErrCode: {\nreadonly Success: 0;\nreadonly MalformedFrame: 1001;\nreadonly UnknownMsgCode: 1002;\nreadonly HandlerNotFound: 1003;\nreadonly DecodeFailed: 1004;\nreadonly HandlerFailed: 1005;\nreadonly SceneCallFailed: 1006;\nreadonly UnexpectedResponseCode: 1007;\nreadonly SceneNotFound: 1008;\nreadonly AmbiguousScene: 1009;\nreadonly RpcIdMismatch: 1010;\nreadonly SceneOverloaded: 1011;\nreadonly ActorLocationNotFound: 1012;\nreadonly SessionNotFound: 1013;\nreadonly ActorTransferring: 1014;\nreadonly LocationConflict: 1015;\nreadonly LocationUnavailable: 1016;\nreadonly ActorLocationFenceRejected: 1017;\n};"
+      "declaration": "export declare const SystemErrCode: {\nreadonly Success: 0;\nreadonly MalformedFrame: 1001;\nreadonly UnknownMsgCode: 1002;\nreadonly HandlerNotFound: 1003;\nreadonly DecodeFailed: 1004;\nreadonly HandlerFailed: 1005;\nreadonly SceneCallFailed: 1006;\nreadonly UnexpectedResponseCode: 1007;\nreadonly SceneNotFound: 1008;\nreadonly AmbiguousScene: 1009;\nreadonly RpcIdMismatch: 1010;\nreadonly SceneOverloaded: 1011;\nreadonly ActorLocationNotFound: 1012;\nreadonly SessionNotFound: 1013;\nreadonly ActorTransferring: 1014;\nreadonly LocationConflict: 1015;\nreadonly LocationUnavailable: 1016;\nreadonly ActorLocationFenceRejected: 1017;\nreadonly ResourceLeaseFenceRejected: 1018;\nreadonly CapabilityUnsupported: 1019;\n};"
     },
     {
       "path": "core/protocol/binary.d.ts",
@@ -1650,7 +1815,7 @@
     },
     {
       "path": "core/protocol/registry.d.ts",
-      "declaration": "import { type MaybePromise } from \"../async\";\nimport type { AnyMessageDescriptor } from \"./message\";\nimport { AnyRpcDescriptor } from \"./rpc\";\nimport type { Logger } from \"../logging/Logger\";\nexport interface Route<TReq, TResp> {\nresponseCode: number;\ndecode(payload: Uint8Array): TReq;\nencode(response: TResp): Uint8Array;\ncreateResponse?: () => TResp;\nhandle?: (request: TReq, context: ProtocolContext) => MaybePromise<TResp>;\n}\nexport interface ProtocolContext {\nconnectionId?: number;\nactorInstanceId?: number;\nactorLocationFenceToken?: bigint;\nmsgcode?: number;\nrpcId?: number;\nrequestId?: string;\ntraceId?: string;\nspanId?: string;\ntraceSampled?: boolean;\nlogger?: Logger;\n}\nexport type ProtocolOutcomeKind = \"success\" | \"business-error\" | \"system-error\" | \"decode-error\" | \"handler-not-found\" | \"message-handler-failed\";\nexport interface ProtocolOutcome {\nkind: ProtocolOutcomeKind;\ncode: number;\ncontext: ProtocolContext;\n}\nexport interface ProtocolMetrics {\nrecord(name: string, elapsedMs: number, msgcode?: number): void;\n}\ninterface MessageRoute<TMessage> {\ndecode(payload: Uint8Array): TMessage;\nhandle?: (message: TMessage, context: ProtocolContext) => MaybePromise<void>;\n}\nexport declare class ProtocolRegistry {\nprivate readonly log;\nprivate readonly metrics?;\nprivate readonly outcome?;\nprivate readonly routes;\nprivate readonly messageRoutes;\nconstructor(log?: (message: string) => void, metrics?: ProtocolMetrics | undefined, outcome?: ((outcome: ProtocolOutcome) => void) | undefined);\nregisterKnownRpc(descriptor: AnyRpcDescriptor): void;\nregisterKnownMessage(descriptor: AnyMessageDescriptor): void;\nregister<TReq, TResp>(requestCode: number, route: Route<TReq, TResp>): void;\nregisterMessage<TMessage>(msgcode: number, route: MessageRoute<TMessage>): void;\nhandle(frame: Uint8Array, context?: ProtocolContext): MaybePromise<Uint8Array | undefined>;\nroutingErrorResponse(frame: Uint8Array, code: number, message: string, context?: ProtocolContext): Uint8Array | undefined;\nreportSystemError(code: number, message: string, context?: ProtocolContext): void;\nprivate handleMessage;\nprivate handleMessageFailure;\nprivate rpcSuccessResponse;\nprivate handlerErrorResponse;\nprivate rpcErrorResponse;\nprivate logSystemError;\nprivate bindContext;\nprivate bindTraceContext;\nprivate recordOutcome;\n}\nexport declare function packFrame(msgcode: number, payload: Uint8Array): Uint8Array;\nexport {};"
+      "declaration": "import { type MaybePromise } from \"../async\";\nimport type { AnyMessageDescriptor } from \"./message\";\nimport { AnyRpcDescriptor } from \"./rpc\";\nimport type { Logger } from \"../logging/Logger\";\nimport type { ResourceLeaseCredential } from \"../process/ResourceLeaseFence\";\nexport interface Route<TReq, TResp> {\nresponseCode: number;\ndecode(payload: Uint8Array): TReq;\nencode(response: TResp): Uint8Array;\ncreateResponse?: () => TResp;\nhandle?: (request: TReq, context: ProtocolContext) => MaybePromise<TResp>;\n}\nexport interface ProtocolContext {\nconnectionId?: number;\nactorInstanceId?: number;\nactorLocationFenceToken?: bigint;\nresourceLease?: ResourceLeaseCredential;\nmsgcode?: number;\nrpcId?: number;\nrequestId?: string;\ntraceId?: string;\nspanId?: string;\ntraceSampled?: boolean;\nlogger?: Logger;\n}\nexport type ProtocolOutcomeKind = \"success\" | \"business-error\" | \"system-error\" | \"decode-error\" | \"handler-not-found\" | \"message-handler-failed\";\nexport interface ProtocolOutcome {\nkind: ProtocolOutcomeKind;\ncode: number;\ncontext: ProtocolContext;\n}\nexport interface ProtocolMetrics {\nrecord(name: string, elapsedMs: number, msgcode?: number): void;\n}\ninterface MessageRoute<TMessage> {\ndecode(payload: Uint8Array): TMessage;\nhandle?: (message: TMessage, context: ProtocolContext) => MaybePromise<void>;\n}\nexport declare class ProtocolRegistry {\nprivate readonly log;\nprivate readonly metrics?;\nprivate readonly outcome?;\nprivate readonly routes;\nprivate readonly messageRoutes;\nconstructor(log?: (message: string) => void, metrics?: ProtocolMetrics | undefined, outcome?: ((outcome: ProtocolOutcome) => void) | undefined);\nregisterKnownRpc(descriptor: AnyRpcDescriptor): void;\nregisterKnownMessage(descriptor: AnyMessageDescriptor): void;\nregister<TReq, TResp>(requestCode: number, route: Route<TReq, TResp>): void;\nregisterMessage<TMessage>(msgcode: number, route: MessageRoute<TMessage>): void;\nhandle(frame: Uint8Array, context?: ProtocolContext): MaybePromise<Uint8Array | undefined>;\nroutingErrorResponse(frame: Uint8Array, code: number, message: string, context?: ProtocolContext): Uint8Array | undefined;\nreportSystemError(code: number, message: string, context?: ProtocolContext): void;\nprivate handleMessage;\nprivate handleMessageFailure;\nprivate rpcSuccessResponse;\nprivate handlerErrorResponse;\nprivate rpcErrorResponse;\nprivate logSystemError;\nprivate bindContext;\nprivate bindTraceContext;\nprivate recordOutcome;\n}\nexport declare function packFrame(msgcode: number, payload: Uint8Array): Uint8Array;\nexport {};"
     },
     {
       "path": "core/protocol/rpc.d.ts",
@@ -1658,7 +1823,7 @@
     },
     {
       "path": "core/public.d.ts",
-      "declaration": "export { isPromiseLike } from \"./async\";\nexport type { MaybePromise } from \"./async\";\nexport { RuntimeDataPackRegistry } from \"./content/RuntimeDataPackRegistry\";\nexport { ProcessRuntimeInfo } from \"./process/ProcessRuntimeInfo\";\nexport type { ProcessEnvironment } from \"./process/ProcessRuntimeInfo\";\nexport { SecureRandom, MAX_SECURE_RANDOM_BYTES } from \"./runtime/SecureRandom\";\nexport { ModuleConfigRegistry } from \"./content/ModuleConfigRegistry\";\nexport type { ModuleConfigCandidate } from \"./content/ModuleConfigRegistry\";\nexport type { RuntimeDataPack, RuntimeDataPackInput, } from \"./content/RuntimeDataPackRegistry\";\nexport { BroadcastHub } from \"./broadcast/BroadcastHub\";\nexport { ClientAudience } from \"./broadcast/ClientAudience\";\nexport { ClientBroadcast } from \"./broadcast/ClientBroadcast\";\nexport type { ClientRouteResolver } from \"./broadcast/ClientBroadcast\";\nexport { defineEventBroadcast, defineLatestBroadcast } from \"./broadcast/types\";\nexport type { BroadcastAudience, BroadcastDescriptor, BroadcastDelivery, BroadcastHubOptions, BroadcastKey, BroadcastMetricsSnapshot, BroadcastRoute, BroadcastTransport, EventBroadcastDescriptor, EncodedAudienceBatch, EncodedRouteFrame, LatestBroadcastDescriptor, } from \"./broadcast/types\";\nexport { Logger } from \"./logging/Logger\";\nexport type { LogCategory, LogFields, LogLevel } from \"./logging/Logger\";\nexport { defineGameModule } from \"./modules/GameModuleSystem\";\nexport type { GameModuleDefinition, GameModuleIdentity, } from \"./modules/GameModuleSystem\";\nexport { applyEntityExtensions, entityExtensionHandler, } from \"./modules/EntityExtensionSystem\";\nexport type { EntityExtensionApplyResult, EntityExtensionHandler, EntityExtensionHandlerOptions, } from \"./modules/EntityExtensionSystem\";\nexport { readU16BE, utf8Decode, utf8Encode } from \"./protocol/binary\";\nexport { encodePacket } from \"./protocol/frame\";\nexport { message } from \"./protocol/message\";\nexport type { Codec, IActorLocationMessage, IActorLocationRequest, IActorLocationResponse, IActorMessage, IActorRequest, IActorResponse, IMessage, IRequest, IResponse, MessageDescriptor, MessageForwardingPolicy, MessageRouting, TransferRoutingPolicy, } from \"./protocol/message\";\nexport type { ProtocolContext } from \"./protocol/registry\";\nexport { RpcError } from \"./protocol/RpcError\";\nexport { rpc } from \"./protocol/rpc\";\nexport type { RpcDescriptor, RpcRouting } from \"./protocol/rpc\";\nexport { SystemErrCode } from \"./protocol/SystemErrCode\";\nexport { LocationDirectory } from \"./location/LocationDirectory\";\nexport type { LocationMutationState, LocationRecord, } from \"./location/LocationDirectory\";\nexport { unitMessageHandler, unitRpcHandler } from \"./process/unitHandlers\";\nexport type { UnitMessageHandler, UnitRpcHandler } from \"./process/unitHandlers\";\nexport { entryScene } from \"./process/registry\";\nexport { messageHandler, rpcHandler } from \"./process/sceneHandlers\";\nexport type { SceneMessageHandler, SceneRpcHandler } from \"./process/sceneHandlers\";\nexport { HttpError, httpHandler, jsonResponse } from \"./process/httpHandlers\";\nexport type { HttpMethod, HttpRequest, HttpResponse, SceneHttpHandler, } from \"./process/httpHandlers\";\nexport { sessionMessageHandler, sessionRpcHandler, } from \"./process/sessionHandlers\";\nexport type { SessionMessageHandler, SessionRpcHandler, } from \"./process/sessionHandlers\";\nexport { SceneMessageHelper } from \"./process/SceneMessageHelper\";\nexport { EntryScene } from \"./process/EntryScene\";\nexport type { CustomMetricSnapshot, CustomMetricKind, ProcessConfig, ProcessDbProxyConfig, ProcessLifecycleConfig, ProcessNetworkConfig, ProcessNativeDataObservabilityConfig, ProcessObservabilityConfig, ProcessPersistenceConfig, ProcessRuntimeConfig, ProcessSchedulingConfig, RuntimeEntrySceneConfig, SceneConfig, SceneHttpConfig, SceneMailboxType, SceneMetricsSnapshot, } from \"./process/types\";\nexport { HostDbProxyTransport, IsHostDbProxyAvailable, } from \"./persistence/HostDbProxyTransport\";\nexport { HostStreamConsumer } from \"./persistence/HostStreamConsumer\";\nexport type { StreamDelivery } from \"./persistence/HostStreamConsumer\";\nexport { HostDbProxyRecords, CreateOutboxEvent } from \"./persistence/HostDbProxyRecords\";\nexport type { DbProxyRecordCommit, DbProxyEventEnvelope } from \"./persistence/HostDbProxyRecords\";\nexport { CreateVersionedEntityRepository, DbProxyEntityRepository, DbProxyQueuedEntityRepository, DbProxyTransactionalEntityRepository, InMemoryVersionedEntityRepository, IsVersionedEntityRevisionConflict, } from \"./persistence/VersionedEntityRepository\";\nexport type { QueuedEntityRepository, TransactionalEntityRepository, VersionedEntityCodec, VersionedEntityMigration, VersionedEntityLoadResult, VersionedEntityRepository, VersionedEntitySaveResult, } from \"./persistence/VersionedEntityRepository\";\nexport { StateReplicationSystem } from \"./replication/StateReplicationSystem\";\nexport type { EncodedStateDelta, StateReplicationSource, } from \"./replication/StateReplicationSystem\";\nexport { ChildEntity, Component, Entity, Scene } from \"./runtime/entities\";\nexport type { ChildEntityAwakeArgs, ChildEntityCtor, ComponentCtor, EntityTransferSnapshot, IDeserialize, ITransfer, OwnedTimerOptions, } from \"./runtime/entities\";\nexport { GlobalIdSystem, requireGlobalId, } from \"./runtime/IdSystem\";\nexport type { GlobalId, GlobalIdConfig, } from \"./runtime/IdSystem\";\nexport { CoroutineLockSystem, SceneLockScope } from \"./runtime/CoroutineLockSystem\";\nexport type { CoroutineLockDomain, CoroutineLockKey, CoroutineLockOptions, } from \"./runtime/CoroutineLockSystem\";\nexport { defineSyncEvent, defineVetoEvent, SceneEventScope, syncEventHandler, vetoEventHandler, } from \"./runtime/SceneEventSystem\";\nexport type { EventPublishResult, SceneEventHandlerOptions, SyncEventDescriptor, SyncSceneEventHandler, VetoEventDescriptor, VetoSceneEventHandler, } from \"./runtime/SceneEventSystem\";\nexport { SceneTaskScope } from \"./runtime/SceneTaskSystem\";\nexport type { SpawnTaskBody, SpawnTaskContext, SpawnTaskId, SceneTaskSignal, } from \"./runtime/SceneTaskSystem\";\nexport { CommitPreparedTransfer, TransferStagingRegistry, } from \"./runtime/EntityTransfer\";\nexport type { PreparedTransferOptions, TransferCommitResult, TransferPrepareResult, TransferStagingSnapshot, TransferStage, } from \"./runtime/EntityTransfer\";\nexport { Game } from \"./runtime/Game\";\nexport type { GameUpdateConfig } from \"./runtime/Game\";\nexport { hotfixFor, systemFor } from \"./hotReload/HotfixSystem\";\nexport { actor, component, lifecycle, scene, transferable } from \"./runtime/metadata\";\nexport type { LifecycleOptions } from \"./runtime/metadata\";\nexport { TimerSystem } from \"./runtime/TimerSystem\";\nexport type { TimerCancelledContext, TimerCancelReason, TimerId, TimerOptions, } from \"./runtime/TimerSystem\";\nexport { TimeSystem } from \"./runtime/TimeSystem\";\nexport type { ActorId, ActorRef, EntityId, InstanceId, PersistentEntityId, MailboxType, SceneId, SceneRef, SceneType, } from \"./runtime/types\";\nexport { ActorUnit, Unit, UnitComponent } from \"./runtime/Unit\";\nexport type { UnitAwakeArgs, UnitCtor } from \"./runtime/Unit\";\nexport { Session, SessionComponent } from \"./runtime/Session\";\nexport type { IFrameFlush, ILateUpdate, IUpdate, IUpdate10Hz, IUpdate5Hz, IUpdate1Hz, } from \"./runtime/UpdateSystem\";"
+      "declaration": "export { isPromiseLike } from \"./async\";\nexport type { MaybePromise } from \"./async\";\nexport { RuntimeDataPackRegistry } from \"./content/RuntimeDataPackRegistry\";\nexport { ProcessRuntimeInfo } from \"./process/ProcessRuntimeInfo\";\nexport type { ProcessEnvironment } from \"./process/ProcessRuntimeInfo\";\nexport { SecureRandom, MAX_SECURE_RANDOM_BYTES } from \"./runtime/SecureRandom\";\nexport { ModuleConfigRegistry } from \"./content/ModuleConfigRegistry\";\nexport type { ModuleConfigCandidate } from \"./content/ModuleConfigRegistry\";\nexport type { RuntimeDataPack, RuntimeDataPackInput, } from \"./content/RuntimeDataPackRegistry\";\nexport { BroadcastHub } from \"./broadcast/BroadcastHub\";\nexport { ClientAudience } from \"./broadcast/ClientAudience\";\nexport { ClientBroadcast } from \"./broadcast/ClientBroadcast\";\nexport type { ClientRouteResolver } from \"./broadcast/ClientBroadcast\";\nexport { defineEventBroadcast, defineLatestBroadcast } from \"./broadcast/types\";\nexport type { BroadcastAudience, BroadcastDescriptor, BroadcastDelivery, BroadcastHubOptions, BroadcastKey, BroadcastMetricsSnapshot, BroadcastRoute, BroadcastTransport, EventBroadcastDescriptor, EncodedAudienceBatch, EncodedRouteFrame, LatestBroadcastDescriptor, } from \"./broadcast/types\";\nexport { Logger } from \"./logging/Logger\";\nexport type { LogCategory, LogFields, LogLevel } from \"./logging/Logger\";\nexport { defineGameModule } from \"./modules/GameModuleSystem\";\nexport type { GameModuleDefinition, GameModuleIdentity, } from \"./modules/GameModuleSystem\";\nexport { applyEntityExtensions, entityExtensionHandler, } from \"./modules/EntityExtensionSystem\";\nexport type { EntityExtensionApplyResult, EntityExtensionHandler, EntityExtensionHandlerOptions, } from \"./modules/EntityExtensionSystem\";\nexport { readU16BE, utf8Decode, utf8Encode } from \"./protocol/binary\";\nexport { encodePacket } from \"./protocol/frame\";\nexport { message } from \"./protocol/message\";\nexport type { Codec, IActorLocationMessage, IActorLocationRequest, IActorLocationResponse, IActorMessage, IActorRequest, IActorResponse, IMessage, IRequest, IResponse, MessageDescriptor, MessageForwardingPolicy, MessageRouting, TransferRoutingPolicy, } from \"./protocol/message\";\nexport type { ProtocolContext } from \"./protocol/registry\";\nexport { RpcError } from \"./protocol/RpcError\";\nexport { rpc } from \"./protocol/rpc\";\nexport type { RpcDescriptor, RpcRouting } from \"./protocol/rpc\";\nexport { SystemErrCode } from \"./protocol/SystemErrCode\";\nexport { LocationDirectory } from \"./location/LocationDirectory\";\nexport type { LocationMutationState, LocationRecord, } from \"./location/LocationDirectory\";\nexport { unitMessageHandler, unitRpcHandler } from \"./process/unitHandlers\";\nexport type { UnitMessageHandler, UnitRpcHandler } from \"./process/unitHandlers\";\nexport { entryScene } from \"./process/registry\";\nexport { messageHandler, rpcHandler } from \"./process/sceneHandlers\";\nexport type { SceneMessageHandler, SceneRpcHandler } from \"./process/sceneHandlers\";\nexport { HttpError, httpHandler, jsonResponse } from \"./process/httpHandlers\";\nexport type { HttpMethod, HttpRequest, HttpResponse, SceneHttpHandler, } from \"./process/httpHandlers\";\nexport { sessionMessageHandler, sessionRpcHandler, } from \"./process/sessionHandlers\";\nexport type { SessionMessageHandler, SessionRpcHandler, } from \"./process/sessionHandlers\";\nexport { SceneMessageHelper } from \"./process/SceneMessageHelper\";\nexport type { ActorLocationTarget } from \"./process/ActorLocation\";\nexport type { SceneCallOptions, SceneSendOptions } from \"./process/context\";\nexport { EntryScene } from \"./process/EntryScene\";\nexport { CompareResourceLeaseEpoch, decodeResourceLeaseEnvelope, encodeResourceLeaseEnvelope, HasResourceLeaseFenceCapability, RequireResourceLeaseFenceCapability, RESOURCE_LEASE_ENVELOPE_VERSION, RESOURCE_LEASE_FENCE_CAPABILITY, ResourceEpochFenceTable, ResourceLeaseEnvelopeMsgCode, } from \"./process/ResourceLeaseFence\";\nexport type { GateEgressLeaseTag, GateLeaseFloorReadyReceipt, NodeCapabilitySet, ResourceEpochFenceMetricsSnapshot, ResourceEpochFloorRecord, ResourceFenceCheckReason, ResourceFenceCheckResult, ResourceLeaseCredential, ResourceLeaseEnvelope, ResourceLeaseEnvelopeInput, ResourceLeaseKey, } from \"./process/ResourceLeaseFence\";\nexport type { CustomMetricSnapshot, CustomMetricKind, ProcessConfig, ProcessDbProxyConfig, ProcessLifecycleConfig, ProcessNetworkConfig, ProcessNativeDataObservabilityConfig, ProcessObservabilityConfig, ProcessPersistenceConfig, ProcessRuntimeConfig, ProcessSchedulingConfig, RuntimeEntrySceneConfig, SceneConfig, SceneHttpConfig, SceneMailboxType, SceneMetricsSnapshot, } from \"./process/types\";\nexport { HostDbProxyTransport, IsHostDbProxyAvailable, } from \"./persistence/HostDbProxyTransport\";\nexport { HostStreamConsumer } from \"./persistence/HostStreamConsumer\";\nexport type { StreamDelivery } from \"./persistence/HostStreamConsumer\";\nexport { HostDbProxyRecords, CreateOutboxEvent } from \"./persistence/HostDbProxyRecords\";\nexport type { DbProxyRecordCommit, DbProxyEventEnvelope } from \"./persistence/HostDbProxyRecords\";\nexport { CreateVersionedEntityRepository, DbProxyEntityRepository, DbProxyQueuedEntityRepository, DbProxyTransactionalEntityRepository, InMemoryVersionedEntityRepository, IsVersionedEntityRevisionConflict, } from \"./persistence/VersionedEntityRepository\";\nexport type { QueuedEntityRepository, TransactionalEntityRepository, VersionedEntityCodec, VersionedEntityMigration, VersionedEntityLoadResult, VersionedEntityRepository, VersionedEntitySaveResult, } from \"./persistence/VersionedEntityRepository\";\nexport { StateReplicationSystem } from \"./replication/StateReplicationSystem\";\nexport type { EncodedStateDelta, StateReplicationSource, } from \"./replication/StateReplicationSystem\";\nexport { ChildEntity, Component, Entity, Scene } from \"./runtime/entities\";\nexport type { ChildEntityAwakeArgs, ChildEntityCtor, ComponentCtor, EntityTransferSnapshot, IDeserialize, ITransfer, OwnedTimerOptions, } from \"./runtime/entities\";\nexport { GlobalIdSystem, requireGlobalId, } from \"./runtime/IdSystem\";\nexport type { GlobalId, GlobalIdConfig, } from \"./runtime/IdSystem\";\nexport { CoroutineLockSystem, SceneLockScope } from \"./runtime/CoroutineLockSystem\";\nexport type { CoroutineLockDomain, CoroutineLockKey, CoroutineLockOptions, } from \"./runtime/CoroutineLockSystem\";\nexport { defineSyncEvent, defineVetoEvent, SceneEventScope, syncEventHandler, vetoEventHandler, } from \"./runtime/SceneEventSystem\";\nexport type { EventPublishResult, SceneEventHandlerOptions, SyncEventDescriptor, SyncSceneEventHandler, VetoEventDescriptor, VetoSceneEventHandler, } from \"./runtime/SceneEventSystem\";\nexport { SceneTaskScope } from \"./runtime/SceneTaskSystem\";\nexport type { SpawnTaskBody, SpawnTaskContext, SpawnTaskId, SceneTaskSignal, } from \"./runtime/SceneTaskSystem\";\nexport { CommitPreparedTransfer, TransferStagingRegistry, } from \"./runtime/EntityTransfer\";\nexport type { PreparedTransferOptions, TransferCommitResult, TransferPrepareResult, TransferStagingSnapshot, TransferStage, } from \"./runtime/EntityTransfer\";\nexport { Game } from \"./runtime/Game\";\nexport type { GameUpdateConfig } from \"./runtime/Game\";\nexport { hotfixFor, systemFor } from \"./hotReload/HotfixSystem\";\nexport { actor, component, lifecycle, scene, transferable } from \"./runtime/metadata\";\nexport type { LifecycleOptions } from \"./runtime/metadata\";\nexport { TimerSystem } from \"./runtime/TimerSystem\";\nexport type { TimerCancelledContext, TimerCancelReason, TimerId, TimerOptions, } from \"./runtime/TimerSystem\";\nexport { TimeSystem } from \"./runtime/TimeSystem\";\nexport type { ActorId, ActorRef, EntityId, InstanceId, PersistentEntityId, MailboxType, SceneId, SceneRef, SceneType, } from \"./runtime/types\";\nexport { ActorUnit, Unit, UnitComponent } from \"./runtime/Unit\";\nexport type { UnitAwakeArgs, UnitCtor } from \"./runtime/Unit\";\nexport { Session, SessionComponent } from \"./runtime/Session\";\nexport type { IFrameFlush, ILateUpdate, IUpdate, IUpdate10Hz, IUpdate5Hz, IUpdate1Hz, } from \"./runtime/UpdateSystem\";"
     },
     {
       "path": "core/replication/StateReplicationSystem.d.ts",

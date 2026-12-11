@@ -111,7 +111,7 @@
     "proto": {
       "command": "npm run codegen:proto",
       "contentInputs": {
-        "app/core/process/InternalFrameProtocol.ts": "8fde04d87a5d858a7d8549cdc5388ab1c560e8f743c5978075374c3810e253b6",
+        "app/core/process/InternalFrameProtocol.ts": "943a98dbfda32f7d340b8f7a542d032f59897df47fb538ab79b13bf7ec5837d0",
         "codegen.config.json": "d2fd836964c11fc89753933d7e57b1ec87603c29ca9bd3cff31dc8f3d40bbc06",
         "proto/opcode.lock.json": "7c1051f6e2bc3943b7c1dbe4da229694455681b8875a346c99279e555edb733f",
         "proto/schema.lock.json": "7c1051f6e2bc3943b7c1dbe4da229694455681b8875a346c99279e555edb733f",

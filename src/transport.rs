@@ -24,6 +24,14 @@ const ACTOR_LOCATION_ENVELOPE_HEADER_LEN: usize = 14;
 const ACTOR_LOCATION_BATCH_ENVELOPE_MSGCODE: u16 = 29_997;
 const TRACE_ENVELOPE_MSGCODE: u16 = 29_996;
 const TRACE_ENVELOPE_HEADER_LEN: usize = 27;
+const RESOURCE_LEASE_ENVELOPE_MSGCODE: u16 = 29_995;
+const RESOURCE_LEASE_ENVELOPE_VERSION: u8 = 1;
+const RESOURCE_LEASE_ENVELOPE_FIXED_HEADER_LEN: usize = 28;
+const MAX_RESOURCE_LEASE_TENANT_ID_LEN: usize = 64;
+const MAX_RESOURCE_LEASE_TYPE_LEN: usize = 128;
+const MAX_RESOURCE_LEASE_ID_LEN: usize = 256;
+const MAX_RESOURCE_LEASE_OWNER_LEN: usize = 256;
+const MAX_INNER_ENVELOPE_LAYERS: usize = 2;
 const TARGET_INGRESS_OVERLOAD_MSGCODE: u16 = 29_998;
 const TARGET_INGRESS_OVERLOAD_FRAME_LEN: usize = 6;
 const TRANSPORT_QUEUE_CAPACITY: usize = 4096;
@@ -1364,40 +1372,133 @@ fn parse_target_ingress_overload(frame: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(frame[2..].try_into().ok()?))
 }
 
-fn extract_rpc_id(frame: &[u8]) -> Result<u32, String> {
-    if frame.len() < 2 {
-        return Err("scene frame is shorter than msgcode".to_string());
+/// 校验并解包版本化 ResourceLease (29995) 内部信封，返回内层帧切片。
+/// Validates and unwraps a versioned ResourceLease (29995) internal envelope, returning the inner frame slice.
+fn unwrap_resource_lease_envelope(frame: &[u8]) -> Result<&[u8], String> {
+    if frame.len() < RESOURCE_LEASE_ENVELOPE_FIXED_HEADER_LEN + 2 {
+        return Err("resource lease envelope is truncated".to_string());
+    }
+    if frame.len() > MAX_SCENE_FRAME_LEN {
+        return Err("resource lease envelope exceeds max frame length".to_string());
+    }
+    let version = frame[2];
+    if version != RESOURCE_LEASE_ENVELOPE_VERSION {
+        return Err(format!(
+            "unsupported resource lease envelope version: {version}"
+        ));
+    }
+    let flags = frame[3];
+    if flags != 0 {
+        return Err(format!("invalid resource lease envelope flags: {flags}"));
+    }
+    let authority_era = u64::from_le_bytes(frame[4..12].try_into().unwrap());
+    let epoch = u64::from_le_bytes(frame[12..20].try_into().unwrap());
+    if authority_era == 0 || authority_era > i64::MAX as u64 {
+        return Err("invalid resource lease authorityEra".to_string());
+    }
+    if epoch == 0 || epoch > i64::MAX as u64 {
+        return Err("invalid resource lease epoch".to_string());
     }
 
-    let msgcode = u16::from_be_bytes([frame[0], frame[1]]);
-    if msgcode == TRACE_ENVELOPE_MSGCODE {
-        if frame.len() < TRACE_ENVELOPE_HEADER_LEN + 2 {
-            return Err("trace envelope is truncated".to_string());
+    let tenant_len = u16::from_be_bytes([frame[20], frame[21]]) as usize;
+    let type_len = u16::from_be_bytes([frame[22], frame[23]]) as usize;
+    let id_len = u16::from_be_bytes([frame[24], frame[25]]) as usize;
+    let owner_len = u16::from_be_bytes([frame[26], frame[27]]) as usize;
+    for (len, max_len, label) in [
+        (tenant_len, MAX_RESOURCE_LEASE_TENANT_ID_LEN, "tenantId"),
+        (type_len, MAX_RESOURCE_LEASE_TYPE_LEN, "resourceType"),
+        (id_len, MAX_RESOURCE_LEASE_ID_LEN, "resourceId"),
+        (owner_len, MAX_RESOURCE_LEASE_OWNER_LEN, "ownerInstance"),
+    ] {
+        if len == 0 || len > max_len {
+            return Err(format!("invalid resource lease {label} length: {len}"));
         }
-        return extract_rpc_id(&frame[TRACE_ENVELOPE_HEADER_LEN..]);
     }
-    if msgcode == ACTOR_LOCATION_BATCH_ENVELOPE_MSGCODE {
-        return Err("actor location batch is a one-way data frame".to_string());
+
+    let payload_offset = RESOURCE_LEASE_ENVELOPE_FIXED_HEADER_LEN
+        .checked_add(tenant_len)
+        .and_then(|value| value.checked_add(type_len))
+        .and_then(|value| value.checked_add(id_len))
+        .and_then(|value| value.checked_add(owner_len))
+        .ok_or_else(|| "resource lease envelope length overflow".to_string())?;
+    if payload_offset + 2 > frame.len() {
+        return Err("resource lease envelope is truncated".to_string());
     }
-    if msgcode == ACTOR_LOCATION_ENVELOPE_MSGCODE {
-        if frame.len() < ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 2 {
-            return Err("actor location envelope is truncated".to_string());
+
+    let mut offset = RESOURCE_LEASE_ENVELOPE_FIXED_HEADER_LEN;
+    for (len, label) in [
+        (tenant_len, "tenantId"),
+        (type_len, "resourceType"),
+        (id_len, "resourceId"),
+        (owner_len, "ownerInstance"),
+    ] {
+        let text = std::str::from_utf8(&frame[offset..offset + len])
+            .map_err(|_| format!("invalid resource lease {label}: non-utf8"))?;
+        if text.trim().is_empty() || text.contains('\0') {
+            return Err(format!("invalid resource lease {label}"));
         }
-        let rpc_id = u32::from_le_bytes(frame[10..14].try_into().unwrap());
-        return if rpc_id == 0 {
-            Err("actor location RPC frame has zero rpcId".to_string())
-        } else {
-            Ok(rpc_id)
-        };
+        offset += len;
+    }
+
+    Ok(&frame[payload_offset..])
+}
+
+fn extract_rpc_id(frame: &[u8]) -> Result<u32, String> {
+    let mut current = frame;
+    let mut seen_trace = false;
+    let mut seen_resource_lease = false;
+    let mut layers = 0_usize;
+
+    loop {
+        if current.len() < 2 {
+            return Err("scene frame is shorter than msgcode".to_string());
+        }
+        let msgcode = u16::from_be_bytes([current[0], current[1]]);
+        if msgcode == TRACE_ENVELOPE_MSGCODE {
+            if seen_trace || layers >= MAX_INNER_ENVELOPE_LAYERS {
+                return Err("duplicate or overly nested trace envelope".to_string());
+            }
+            if current.len() < TRACE_ENVELOPE_HEADER_LEN + 2 {
+                return Err("trace envelope is truncated".to_string());
+            }
+            seen_trace = true;
+            layers += 1;
+            current = &current[TRACE_ENVELOPE_HEADER_LEN..];
+            continue;
+        }
+        if msgcode == RESOURCE_LEASE_ENVELOPE_MSGCODE {
+            if seen_resource_lease || layers >= MAX_INNER_ENVELOPE_LAYERS {
+                return Err("duplicate or overly nested resource lease envelope".to_string());
+            }
+            seen_resource_lease = true;
+            layers += 1;
+            current = unwrap_resource_lease_envelope(current)?;
+            continue;
+        }
+        if msgcode == ACTOR_LOCATION_BATCH_ENVELOPE_MSGCODE {
+            return Err("actor location batch is a one-way data frame".to_string());
+        }
+        if msgcode == ACTOR_LOCATION_ENVELOPE_MSGCODE {
+            if current.len() < ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 2 {
+                return Err("actor location envelope is truncated".to_string());
+            }
+            let rpc_id = u32::from_le_bytes(current[10..14].try_into().unwrap());
+            return if rpc_id == 0 {
+                Err("actor location RPC frame has zero rpcId".to_string())
+            } else {
+                Ok(rpc_id)
+            };
+        }
+        break;
     }
 
     let mut offset = 2;
-    while offset < frame.len() {
-        let tag = read_varint(frame, &mut offset)?;
+    while offset < current.len() {
+        let tag = read_varint(current, &mut offset)?;
         let field_number = tag >> 3;
         let wire_type = (tag & 0x07) as u8;
         if field_number == 90 && wire_type == 0 {
-            return u32::try_from(read_varint(frame, &mut offset)?)
+            return u32::try_from(read_varint(current, &mut offset)?)
                 .map_err(|_| "rpcId exceeds uint32".to_string())
                 .and_then(|rpc_id| {
                     if rpc_id == 0 {
@@ -1407,27 +1508,50 @@ fn extract_rpc_id(frame: &[u8]) -> Result<u32, String> {
                     }
                 });
         }
-        skip_field(frame, &mut offset, wire_type)?;
+        skip_field(current, &mut offset, wire_type)?;
     }
 
     Err("scene RPC frame has no rpcId".to_string())
 }
 
 fn metric_msgcode(frame: &[u8]) -> u16 {
-    if frame.len() >= TRACE_ENVELOPE_HEADER_LEN + 2
-        && u16::from_be_bytes([frame[0], frame[1]]) == TRACE_ENVELOPE_MSGCODE
-    {
-        return metric_msgcode(&frame[TRACE_ENVELOPE_HEADER_LEN..]);
+    let mut current = frame;
+    let mut seen_trace = false;
+    let mut seen_resource_lease = false;
+    let mut layers = 0_usize;
+
+    while current.len() >= 2 && layers < MAX_INNER_ENVELOPE_LAYERS {
+        let msgcode = u16::from_be_bytes([current[0], current[1]]);
+        if msgcode == TRACE_ENVELOPE_MSGCODE && !seen_trace {
+            if current.len() < TRACE_ENVELOPE_HEADER_LEN + 2 {
+                break;
+            }
+            seen_trace = true;
+            layers += 1;
+            current = &current[TRACE_ENVELOPE_HEADER_LEN..];
+            continue;
+        }
+        if msgcode == RESOURCE_LEASE_ENVELOPE_MSGCODE && !seen_resource_lease {
+            let Ok(inner) = unwrap_resource_lease_envelope(current) else {
+                break;
+            };
+            seen_resource_lease = true;
+            layers += 1;
+            current = inner;
+            continue;
+        }
+        break;
     }
-    if frame.len() >= ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 2
-        && u16::from_be_bytes([frame[0], frame[1]]) == ACTOR_LOCATION_ENVELOPE_MSGCODE
+
+    if current.len() >= ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 2
+        && u16::from_be_bytes([current[0], current[1]]) == ACTOR_LOCATION_ENVELOPE_MSGCODE
     {
         return u16::from_be_bytes([
-            frame[ACTOR_LOCATION_ENVELOPE_HEADER_LEN],
-            frame[ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 1],
+            current[ACTOR_LOCATION_ENVELOPE_HEADER_LEN],
+            current[ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 1],
         ]);
     }
-    frame
+    current
         .get(..2)
         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
         .unwrap_or_default()
@@ -1655,6 +1779,261 @@ mod tests {
         frame[2..].copy_from_slice(&1_u32.to_le_bytes());
 
         assert_eq!(inner_frame_rpc_id(&frame), None);
+    }
+
+    fn build_resource_lease_envelope(
+        tenant: &str,
+        resource_type: &str,
+        resource_id: &str,
+        owner: &str,
+        era: u64,
+        epoch: u64,
+        inner: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(
+            RESOURCE_LEASE_ENVELOPE_FIXED_HEADER_LEN
+                + tenant.len()
+                + resource_type.len()
+                + resource_id.len()
+                + owner.len()
+                + inner.len(),
+        );
+        frame.extend_from_slice(&RESOURCE_LEASE_ENVELOPE_MSGCODE.to_be_bytes());
+        frame.push(RESOURCE_LEASE_ENVELOPE_VERSION);
+        frame.push(0);
+        frame.extend_from_slice(&era.to_le_bytes());
+        frame.extend_from_slice(&epoch.to_le_bytes());
+        frame.extend_from_slice(&(tenant.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&(resource_type.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&(resource_id.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&(owner.len() as u16).to_be_bytes());
+        frame.extend_from_slice(tenant.as_bytes());
+        frame.extend_from_slice(resource_type.as_bytes());
+        frame.extend_from_slice(resource_id.as_bytes());
+        frame.extend_from_slice(owner.as_bytes());
+        frame.extend_from_slice(inner);
+        frame
+    }
+
+    #[test]
+    fn resource_lease_envelope_preserves_rpc_multiplexing_and_business_msgcode() {
+        let business = vec![0, 41, 0xd0, 0x05, 0x4d];
+        let leased = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &business,
+        );
+        assert_eq!(extract_rpc_id(&leased).unwrap(), 77);
+        assert_eq!(inner_frame_rpc_id(&leased), Some(77));
+        assert_eq!(metric_msgcode(&leased), 41);
+
+        // Trace -> ResourceLease -> Business RPC
+        let mut trace_then_lease = vec![0_u8; TRACE_ENVELOPE_HEADER_LEN];
+        trace_then_lease[..2].copy_from_slice(&TRACE_ENVELOPE_MSGCODE.to_be_bytes());
+        trace_then_lease[2] = 1;
+        trace_then_lease[18] = 1;
+        trace_then_lease.extend_from_slice(&leased);
+        assert_eq!(extract_rpc_id(&trace_then_lease).unwrap(), 77);
+        assert_eq!(metric_msgcode(&trace_then_lease), 41);
+
+        // ResourceLease -> Trace -> Business RPC
+        let mut trace_inner = vec![0_u8; TRACE_ENVELOPE_HEADER_LEN];
+        trace_inner[..2].copy_from_slice(&TRACE_ENVELOPE_MSGCODE.to_be_bytes());
+        trace_inner[2] = 1;
+        trace_inner[18] = 1;
+        trace_inner.extend_from_slice(&business);
+        let lease_then_trace = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &trace_inner,
+        );
+        assert_eq!(extract_rpc_id(&lease_then_trace).unwrap(), 77);
+        assert_eq!(metric_msgcode(&lease_then_trace), 41);
+
+        // Trace -> ResourceLease -> ActorLocation RPC
+        let mut actor = vec![0_u8; ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 2];
+        actor[..2].copy_from_slice(&ACTOR_LOCATION_ENVELOPE_MSGCODE.to_be_bytes());
+        actor[2..10].copy_from_slice(&42_u64.to_le_bytes());
+        actor[10..14].copy_from_slice(&77_u32.to_le_bytes());
+        actor[14..16].copy_from_slice(&55_u16.to_be_bytes());
+        let leased_actor = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &actor,
+        );
+        let mut traced_leased_actor = vec![0_u8; TRACE_ENVELOPE_HEADER_LEN];
+        traced_leased_actor[..2].copy_from_slice(&TRACE_ENVELOPE_MSGCODE.to_be_bytes());
+        traced_leased_actor[2] = 1;
+        traced_leased_actor[18] = 1;
+        traced_leased_actor.extend_from_slice(&leased_actor);
+        assert_eq!(extract_rpc_id(&traced_leased_actor).unwrap(), 77);
+        assert_eq!(metric_msgcode(&traced_leased_actor), 55);
+
+        // ResourceLease -> ActorLocationBatch is one-way data
+        let mut batch = vec![0_u8; 6];
+        batch[..2].copy_from_slice(&ACTOR_LOCATION_BATCH_ENVELOPE_MSGCODE.to_be_bytes());
+        batch[2..].copy_from_slice(&1_u32.to_le_bytes());
+        let leased_batch = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &batch,
+        );
+        assert_eq!(inner_frame_rpc_id(&leased_batch), None);
+
+        // ResourceLease -> ActorLocation(rpcId=0) is one-way data
+        let mut one_way_actor = vec![0_u8; ACTOR_LOCATION_ENVELOPE_HEADER_LEN + 2];
+        one_way_actor[..2].copy_from_slice(&ACTOR_LOCATION_ENVELOPE_MSGCODE.to_be_bytes());
+        one_way_actor[2..10].copy_from_slice(&42_u64.to_le_bytes());
+        let leased_one_way_actor = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &one_way_actor,
+        );
+        assert_eq!(inner_frame_rpc_id(&leased_one_way_actor), None);
+    }
+
+    #[test]
+    fn rejects_malformed_truncated_or_nested_resource_lease_envelopes() {
+        let business = vec![0, 41, 0xd0, 0x05, 0x4d];
+        let valid = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &business,
+        );
+
+        let mut bad_version = valid.clone();
+        bad_version[2] = 2;
+        assert!(
+            extract_rpc_id(&bad_version)
+                .unwrap_err()
+                .contains("version")
+        );
+
+        let mut bad_flags = valid.clone();
+        bad_flags[3] = 1;
+        assert!(extract_rpc_id(&bad_flags).unwrap_err().contains("flags"));
+
+        let mut zero_tenant = valid.clone();
+        zero_tenant[20..22].copy_from_slice(&0_u16.to_be_bytes());
+        assert!(
+            extract_rpc_id(&zero_tenant)
+                .unwrap_err()
+                .contains("tenantId length")
+        );
+
+        let truncated = &valid[..valid.len() - business.len() + 1];
+        assert!(extract_rpc_id(truncated).unwrap_err().contains("truncated"));
+
+        // Duplicate ResourceLease -> ResourceLease rejected without unbounded recursion
+        let nested_lease = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &valid,
+        );
+        assert!(
+            extract_rpc_id(&nested_lease)
+                .unwrap_err()
+                .contains("duplicate or overly nested")
+        );
+
+        // Deeply nested Trace frames rejected cleanly without stack overflow
+        let mut deep_trace = business.clone();
+        for _ in 0..64 {
+            let mut next = vec![0_u8; TRACE_ENVELOPE_HEADER_LEN];
+            next[..2].copy_from_slice(&TRACE_ENVELOPE_MSGCODE.to_be_bytes());
+            next.extend_from_slice(&deep_trace);
+            deep_trace = next;
+        }
+        assert!(
+            extract_rpc_id(&deep_trace)
+                .unwrap_err()
+                .contains("duplicate or overly nested")
+        );
+        // metric_msgcode also terminates safely without recursion overflow
+        let _ = metric_msgcode(&deep_trace);
+    }
+
+    /// 验证携带 ResourceLease (29995) 信封的 RPC 能通过真实内部 TCP 传输完成请求发送与响应匹配。
+    /// Verifies that a ResourceLease (29995)-wrapped RPC round-trips over real inner TCP transport.
+    #[tokio::test]
+    async fn resource_lease_wrapped_rpc_round_trips_over_inner_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_test_handshake(&mut stream).await;
+            let request = read_test_frame(&mut stream).await;
+            assert_eq!(
+                u16::from_be_bytes([request[0], request[1]]),
+                RESOURCE_LEASE_ENVELOPE_MSGCODE
+            );
+            assert_eq!(extract_rpc_id(&request).unwrap(), 42);
+            write_test_frame(&mut stream, &test_frame(42)).await;
+        });
+
+        let (command_tx, command_rx) = mpsc::channel(8);
+        let metrics = Arc::new(RemoteTransportMetrics::default());
+        let worker = run_test_connection(
+            "lease_target".to_string(),
+            address,
+            command_rx,
+            Arc::clone(&metrics),
+        );
+
+        let leased_req = build_resource_lease_envelope(
+            "default",
+            "map_instance",
+            "9001",
+            "maphost-a#1",
+            1,
+            2,
+            &test_frame(42),
+        );
+        let (resp_tx, resp_rx) = oneshot::channel();
+        command_tx
+            .send(test_connection_command(
+                leased_req,
+                Instant::now() + Duration::from_secs(2),
+                CommandCompletion::Call(resp_tx),
+            ))
+            .await
+            .unwrap();
+
+        let response = resp_rx.await.unwrap().unwrap();
+        assert_eq!(extract_rpc_id(&response).unwrap(), 42);
+        assert_eq!(metrics.pending_calls.load(Ordering::Relaxed), 0);
+
+        drop(command_tx);
+        worker.await.unwrap();
+        server.await.unwrap();
     }
 
     #[test]

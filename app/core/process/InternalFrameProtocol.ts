@@ -1,5 +1,6 @@
 /** Core内部传输信封的保留msgcode；业务protobuf不得占用。 / Reserved msgcodes for Core-internal transport envelopes; business protobuf must not use them. */
 export const InternalFrameMsgCode = Object.freeze({
+  ResourceLease: 29_995,
   Trace: 29_996,
   ActorLocationBatch: 29_997,
   ActorLocation: 29_999,
@@ -34,6 +35,21 @@ export const TraceEnvelopeLayout = Object.freeze({
   spanIdOffset: 18,
   flagsOffset: 26,
   headerBytes: 27,
+} as const);
+
+/** ResourceLease版本化信封固定头布局；变长UTF-8身份字段与内嵌帧紧随其后。 / Fixed header layout of a versioned ResourceLease envelope; variable UTF-8 identity fields and embedded frame follow immediately. */
+export const ResourceLeaseEnvelopeLayout = Object.freeze({
+  msgCodeOffset: 0,
+  versionOffset: 2,
+  flagsOffset: 3,
+  authorityEraOffset: 4,
+  epochOffset: 12,
+  tenantIdLengthOffset: 20,
+  resourceTypeLengthOffset: 22,
+  resourceIdLengthOffset: 24,
+  ownerInstanceLengthOffset: 26,
+  fixedHeaderBytes: 28,
+  currentVersion: 1,
 } as const);
 
 const internalCodes = Object.values(InternalFrameMsgCode);

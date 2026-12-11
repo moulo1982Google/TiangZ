@@ -1,5 +1,6 @@
 import { BinaryReader, readU16BE } from "../protocol/binary";
 import type { SceneConfig } from "./types";
+import type { ResourceLeaseCredential } from "./ResourceLeaseFence";
 import {
   ActorLocationBatchEnvelopeLayout,
   ActorLocationEnvelopeLayout,
@@ -17,6 +18,8 @@ export interface ActorLocationTarget {
   scene: SceneConfig;
   /** 非零值由目标Actor校验，用于拒绝旧路由所有者的迟到消息。 / A non-zero value is fenced by the target Actor to reject stale route owners. */
   fenceToken?: bigint;
+  /** 可选跨机器资源租约凭证；提供后 Gate/Scene 在转发 Actor RPC、单向帧与 latest 批量帧时自动封装 ResourceLease (29995)。 / Optional cross-machine resource lease credential; when set, Gate/Scene wraps forwarded Actor RPCs, one-way frames, and latest batches in ResourceLease (29995). */
+  resourceLease?: ResourceLeaseCredential;
 }
 
 export interface ActorLocationEnvelope {
@@ -63,10 +66,25 @@ export class ActorLocationDirectory {
 function sameTarget(left: ActorLocationTarget, right: ActorLocationTarget): boolean {
   return left.instanceId === right.instanceId &&
     (left.fenceToken ?? 0n) === (right.fenceToken ?? 0n) &&
+    sameResourceLease(left.resourceLease, right.resourceLease) &&
     left.scene.name === right.scene.name &&
     left.scene.sceneType === right.scene.sceneType &&
     left.scene.innerIp === right.scene.innerIp &&
     left.scene.port === right.scene.port;
+}
+
+function sameResourceLease(
+  left: ResourceLeaseCredential | undefined,
+  right: ResourceLeaseCredential | undefined,
+): boolean {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  return left.tenantId === right.tenantId &&
+    left.resourceType === right.resourceType &&
+    left.resourceId === right.resourceId &&
+    left.authorityEra === right.authorityEra &&
+    left.epoch === right.epoch &&
+    left.ownerInstance === right.ownerInstance;
 }
 
 /** 使用固定 Actor InstanceId 路由元数据包装内部帧。 / Wraps an inner frame with fixed Actor InstanceId routing metadata. */

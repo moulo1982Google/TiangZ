@@ -10,8 +10,13 @@ import {
   ActorLocationBatchEnvelopeLayout,
   ActorLocationEnvelopeLayout,
   InternalFrameMsgCode,
+  ResourceLeaseEnvelopeLayout,
   TraceEnvelopeLayout,
 } from "../../app/core/process/InternalFrameProtocol";
+import {
+  decodeResourceLeaseEnvelope,
+  encodeResourceLeaseEnvelope,
+} from "../../app/core/process/ResourceLeaseFence";
 import {
   decodeTraceEnvelope,
   encodeTraceEnvelope,
@@ -19,7 +24,8 @@ import {
 
 describe("Core internal frame protocol", () => {
   test("uses stable unique msgcodes and fixed layouts", () => {
-    expect(new Set(Object.values(InternalFrameMsgCode)).size).toBe(3);
+    expect(new Set(Object.values(InternalFrameMsgCode)).size).toBe(4);
+    expect(InternalFrameMsgCode.ResourceLease).toBe(29_995);
     expect(ActorLocationEnvelopeLayout).toEqual({
       msgCodeOffset: 0,
       instanceIdOffset: 2,
@@ -29,6 +35,8 @@ describe("Core internal frame protocol", () => {
     });
     expect(ActorLocationBatchEnvelopeLayout.entry.headerBytes).toBe(20);
     expect(TraceEnvelopeLayout.headerBytes).toBe(27);
+    expect(ResourceLeaseEnvelopeLayout.fixedHeaderBytes).toBe(28);
+    expect(ResourceLeaseEnvelopeLayout.currentVersion).toBe(1);
   });
 
   test("matches the ActorLocation golden byte vector", () => {
@@ -107,5 +115,28 @@ describe("Core internal frame protocol", () => {
     const invalid = Uint8Array.from(encoded);
     invalid[TraceEnvelopeLayout.flagsOffset] = 2;
     expect(() => decodeTraceEnvelope(invalid)).toThrow(/flags/);
+  });
+
+  test("round-trips ResourceLease envelopes and rejects malformed headers", () => {
+    const encoded = encodeResourceLeaseEnvelope({
+      tenantId: "tenant-1",
+      resourceType: "map_instance",
+      resourceId: "dungeon-7",
+      authorityEra: 2n,
+      epoch: 5n,
+      ownerInstance: "maphost-2#boot-1",
+      frame: Uint8Array.of(0x27, 0x10, 0xab),
+    });
+    expect(decodeResourceLeaseEnvelope(encoded)).toEqual({
+      version: 1,
+      tenantId: "tenant-1",
+      resourceType: "map_instance",
+      resourceId: "dungeon-7",
+      authorityEra: 2n,
+      epoch: 5n,
+      ownerInstance: "maphost-2#boot-1",
+      frame: Uint8Array.of(0x27, 0x10, 0xab),
+    });
+    expect(() => decodeResourceLeaseEnvelope(encoded.subarray(0, encoded.byteLength - 2))).toThrow(/truncated/);
   });
 });

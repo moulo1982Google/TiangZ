@@ -17,4 +17,6 @@ export const SystemErrCode = {
   LocationConflict: 1015,
   LocationUnavailable: 1016,
   ActorLocationFenceRejected: 1017,
+  ResourceLeaseFenceRejected: 1018,
+  CapabilityUnsupported: 1019,
 } as const;
