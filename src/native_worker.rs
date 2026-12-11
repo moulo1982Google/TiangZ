@@ -2,18 +2,15 @@
 //! Owns module threads, cancellable fixed-slot FIFO queues, binary v2 framing, and budget barriers without accessing V8 memory.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll};
 use std::time::Instant;
 
 use deno_core::convert::Uint8Array;
-use deno_core::{OpMetricsEvent, OpState, op2};
+use deno_core::{OpMetricsEvent, OpState, ToV8, op2};
 use deno_error::JsErrorBox;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
@@ -880,6 +877,19 @@ struct OutputByteLease {
     bytes: usize,
 }
 
+impl OutputByteLease {
+    /// 计算完成后把预留的输出上限收缩到实际响应帧字节数，立即归还多余字节额度。
+    /// Shrinks a pre-reserved output budget to the actual response byte length upon completion, refunding the delta immediately.
+    fn shrink_to(&mut self, actual_bytes: usize) {
+        debug_assert!(actual_bytes <= self.bytes);
+        if actual_bytes < self.bytes {
+            let refund = self.bytes - actual_bytes;
+            self.bytes = actual_bytes;
+            self.budget.release_bytes(self.worker_idx, refund);
+        }
+    }
+}
+
 impl Drop for OutputByteLease {
     fn drop(&mut self) {
         self.budget.release_bytes(self.worker_idx, self.bytes);
@@ -899,16 +909,117 @@ impl Drop for DeliveryLease {
     }
 }
 
-/// V8 实际接收异步结果前保留的预算守卫；由 `delivery_metrics` 交付回调或宿主销毁释放。
-/// Budget guard retained until V8 actually receives an async result, released by `delivery_metrics` or host drop.
+/// 跟踪已脱离计算槽位但尚未交付给 V8（或尚未释放）的结果数量，保证与队列/运行中任务严格无重叠。
+/// Tracks settled job results not yet delivered to V8 (or released), strictly disjoint from queued/running compute slots.
+#[derive(Debug)]
+struct UndeliveredToken {
+    counter: Arc<AtomicUsize>,
+}
+
+impl UndeliveredToken {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for UndeliveredToken {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 绑定具体 `worker_idx` 的交付与输出字节预算守卫；随 `GuardedBinaryDelivery::to_v8` 交付 V8 或运行时销毁而精确归还到原 Worker。
+/// Per-op delivery and output byte budget guard pinned to its owning `worker_idx`; released directly to that exact worker when V8 receives the value or the runtime shuts down.
 struct DeliveredBudgetGuard {
+    worker_idx: usize,
     _delivery_lease: DeliveryLease,
     _output_lease: Option<OutputByteLease>,
+    _undelivered: Option<UndeliveredToken>,
+}
+
+impl DeliveredBudgetGuard {
+    fn new(
+        delivery_lease: DeliveryLease,
+        output_lease: Option<OutputByteLease>,
+        undelivered: Option<UndeliveredToken>,
+    ) -> Self {
+        let worker_idx = delivery_lease.worker_idx;
+        if let Some(ref output) = output_lease {
+            debug_assert_eq!(output.worker_idx, worker_idx);
+        }
+        Self {
+            worker_idx,
+            _delivery_lease: delivery_lease,
+            _output_lease: output_lease,
+            _undelivered: undelivered,
+        }
+    }
+}
+
+/// 绑定单次异步调用对应 `worker_idx` 预算守卫的二进制 V8 返回体，消除跨 Worker FIFO 配对错位。
+/// V8 return wrapper for binary worker awaits carrying the exact owning `worker_idx` budget guard, eliminating cross-worker FIFO mismatch.
+struct GuardedBinaryDelivery {
+    outcome: Result<Uint8Array, JsErrorBox>,
+    guard: Option<DeliveredBudgetGuard>,
+}
+
+impl<'a> ToV8<'a> for GuardedBinaryDelivery {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        mut self,
+        scope: &mut deno_core::v8::PinScope<'a, 'i>,
+    ) -> Result<deno_core::v8::Local<'a, deno_core::v8::Value>, Self::Error> {
+        let guard = self.guard.take();
+        if let Some(ref g) = guard {
+            debug_assert_eq!(g.worker_idx, g._delivery_lease.worker_idx);
+        }
+        let converted = match self.outcome {
+            Ok(bytes) => bytes.to_v8(scope),
+            Err(error) => Err(error),
+        };
+        drop(guard);
+        converted
+    }
+}
+
+/// 绑定传统字符串异步调用待交付令牌的 V8 返回体，仅在结果真正交付给 V8 后归还待交付计数。
+/// V8 return wrapper for legacy text worker calls holding the undelivered token until V8 receives the result.
+struct GuardedTextDelivery {
+    outcome: Result<String, JsErrorBox>,
+    undelivered: Option<UndeliveredToken>,
+}
+
+impl<'a> ToV8<'a> for GuardedTextDelivery {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        mut self,
+        scope: &mut deno_core::v8::PinScope<'a, 'i>,
+    ) -> Result<deno_core::v8::Local<'a, deno_core::v8::Value>, Self::Error> {
+        let undelivered = self.undelivered.take();
+        let converted = match self.outcome {
+            Ok(text) => deno_core::v8::String::new(scope, &text)
+                .map(Into::into)
+                .ok_or_else(|| JsErrorBox::generic("native worker output string too long for V8")),
+            Err(error) => Err(error),
+        };
+        drop(undelivered);
+        converted
+    }
+}
+
+#[derive(Debug)]
+struct DeliveredTextResult {
+    outcome: Result<String, String>,
+    undelivered: UndeliveredToken,
 }
 
 struct DeliveredBinaryResult {
     outcome: Result<Vec<u8>, WorkerError>,
     output_lease: Option<OutputByteLease>,
+    undelivered: UndeliveredToken,
 }
 
 /// Rust 侧持有的二进制任务结果句柄；丢弃不会触发撤单，接收或丢弃时自动归还交付预算。
@@ -941,8 +1052,10 @@ impl BinaryTaskHandle {
         let DeliveredBinaryResult {
             outcome,
             output_lease,
+            undelivered,
         } = delivered;
         drop(output_lease);
+        drop(undelivered);
         drop(_delivery_lease);
         outcome
     }
@@ -970,57 +1083,72 @@ enum JobPayload {
 }
 
 enum JobReply {
-    Text(oneshot::Sender<Result<String, String>>),
+    Text(oneshot::Sender<DeliveredTextResult>),
     Binary(oneshot::Sender<DeliveredBinaryResult>),
 }
 
 impl JobReply {
-    fn send_cancelled(self) {
+    fn send_cancelled(self, undelivered: UndeliveredToken) {
         match self {
             Self::Text(tx) => {
-                let _ = tx.send(Err("native worker task cancelled".into()));
+                let _ = tx.send(DeliveredTextResult {
+                    outcome: Err("native worker task cancelled".into()),
+                    undelivered,
+                });
             }
             Self::Binary(tx) => {
                 let _ = tx.send(DeliveredBinaryResult {
                     outcome: Err(WorkerError::cancelled()),
                     output_lease: None,
+                    undelivered,
                 });
             }
         }
     }
 
-    fn send_terminated(self) {
+    fn send_terminated(self, undelivered: UndeliveredToken) {
         match self {
             Self::Text(tx) => {
-                let _ = tx.send(Err("native worker terminated".into()));
+                let _ = tx.send(DeliveredTextResult {
+                    outcome: Err("native worker terminated".into()),
+                    undelivered,
+                });
             }
             Self::Binary(tx) => {
                 let _ = tx.send(DeliveredBinaryResult {
                     outcome: Err(WorkerError::worker_terminated()),
                     output_lease: None,
+                    undelivered,
                 });
             }
         }
     }
 
-    fn send_panicked(self) {
+    fn send_panicked(self, undelivered: UndeliveredToken) {
         match self {
             Self::Text(tx) => {
-                let _ = tx.send(Err("native worker computation panicked".into()));
+                let _ = tx.send(DeliveredTextResult {
+                    outcome: Err("native worker computation panicked".into()),
+                    undelivered,
+                });
             }
             Self::Binary(tx) => {
                 let _ = tx.send(DeliveredBinaryResult {
                     outcome: Err(WorkerError::computation_panicked()),
                     output_lease: None,
+                    undelivered,
                 });
             }
         }
     }
 
-    fn send_outcome(self, outcome: JobOutcome) {
+    fn send_outcome(self, outcome: JobOutcome, undelivered: UndeliveredToken) {
         match (self, outcome) {
             (Self::Text(tx), JobOutcome::Text(result)) => {
-                let _ = tx.send(result);
+                let _ = tx.send(DeliveredTextResult {
+                    outcome: result,
+                    undelivered,
+                });
             }
             (
                 Self::Binary(tx),
@@ -1033,6 +1161,7 @@ impl JobReply {
                 let _ = tx.send(DeliveredBinaryResult {
                     outcome,
                     output_lease,
+                    undelivered,
                 });
             }
             _ => unreachable!("mismatched worker reply and outcome kind"),
@@ -1276,6 +1405,7 @@ struct Shared {
     changed: Notify,
     budget: Arc<ProcessBudget>,
     worker_budget_idx: Option<usize>,
+    settled_undelivered: Arc<AtomicUsize>,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1298,14 +1428,16 @@ impl Drop for WorkerExitGuard<'_> {
             while let Some(slot_index) = queue.fifo_head {
                 queue.unlink_fifo(slot_index);
                 if let Some(job) = queue.slots[slot_index].job.take() {
-                    drained_jobs.push(job);
+                    let undelivered =
+                        UndeliveredToken::new(Arc::clone(&self.state.settled_undelivered));
+                    drained_jobs.push((job, undelivered));
                 }
                 queue.settle_slot(slot_index, TerminalKind::WorkerTerminated);
             }
             (was_accepting, was_running, drained_jobs)
         };
         let drained_count = drained_jobs.len();
-        for job in drained_jobs {
+        for (job, undelivered) in drained_jobs {
             // 释放输入缓冲区与输入字节预算后，再向结果通道发送线程终止错误。
             // Release input payload and byte budget before sending the termination error.
             let SlotJob {
@@ -1316,7 +1448,7 @@ impl Drop for WorkerExitGuard<'_> {
             } = job;
             drop(payload);
             drop(input_lease);
-            reply.send_terminated();
+            reply.send_terminated(undelivered);
         }
         if drained_count > 0 || was_running || was_accepting {
             crate::host_wake::notify_async_result();
@@ -1353,6 +1485,12 @@ impl Drop for JobGuard<'_> {
             .map(JobOutcome::executed_outcome)
             .unwrap_or(ExecutedOutcome::Failed);
         let elapsed_micros = self.started.elapsed().as_micros() as u64;
+        // 先递增待交付计数再释放计算槽位，确保 pending() 在状态交接瞬间不会出现归零空窗。
+        // Increment undelivered count before settling the compute slot so pending() never dips to 0 during handoff.
+        let undelivered = self
+            .reply
+            .is_some()
+            .then(|| UndeliveredToken::new(Arc::clone(&self.state.settled_undelivered)));
         {
             let mut queue = lock_unpoisoned(&self.state.queue);
             queue.settle_slot(
@@ -1363,10 +1501,10 @@ impl Drop for JobGuard<'_> {
                 },
             );
         }
-        if let Some(reply) = self.reply.take() {
+        if let (Some(reply), Some(undelivered)) = (self.reply.take(), undelivered) {
             match outcome {
-                Some(result) => reply.send_outcome(result),
-                None => reply.send_panicked(),
+                Some(result) => reply.send_outcome(result, undelivered),
+                None => reply.send_panicked(undelivered),
             }
         }
         // 结果已可取后再叫醒主循环，空闲 Process 无需等到下一个 idle tick。
@@ -1415,6 +1553,7 @@ impl Worker {
             ComputeKind::Text(spec.compute),
             budget,
             None,
+            Arc::new(AtomicUsize::new(0)),
         )
     }
 
@@ -1424,6 +1563,7 @@ impl Worker {
         worker_id: u32,
         spec: WorkerSpec,
         budget: Arc<ProcessBudget>,
+        settled_undelivered: Arc<AtomicUsize>,
     ) -> std::io::Result<Self> {
         Self::spawn_inner(
             host_instance_id,
@@ -1436,6 +1576,7 @@ impl Worker {
             ComputeKind::Text(spec.compute),
             budget,
             None,
+            settled_undelivered,
         )
     }
 
@@ -1448,6 +1589,7 @@ impl Worker {
         budget: Arc<ProcessBudget>,
         worker_budget_idx: usize,
         max_slot_generation: u32,
+        settled_undelivered: Arc<AtomicUsize>,
     ) -> std::io::Result<Self> {
         Self::spawn_inner(
             host_instance_id,
@@ -1460,6 +1602,7 @@ impl Worker {
             ComputeKind::Binary(spec.compute),
             budget,
             Some(worker_budget_idx),
+            settled_undelivered,
         )
     }
 
@@ -1475,6 +1618,7 @@ impl Worker {
         compute: ComputeKind,
         budget: Arc<ProcessBudget>,
         worker_budget_idx: Option<usize>,
+        settled_undelivered: Arc<AtomicUsize>,
     ) -> std::io::Result<Self> {
         let mode = match compute {
             ComputeKind::Text(_) => WorkerMode::Text,
@@ -1486,6 +1630,7 @@ impl Worker {
             changed: Notify::new(),
             budget,
             worker_budget_idx,
+            settled_undelivered,
         });
         let state = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -1549,6 +1694,33 @@ impl Worker {
                             job_guard.finish(JobOutcome::Text(result));
                         }
                         (ComputeKind::Binary(func), JobPayload::Binary { bytes, op_id }) => {
+                            // 先按 max_output_bytes 预留输出峰值额度，避免计算闭包在预算不足时盲目分配；
+                            // 完成后收缩到实际 output.len()，错误或 panic 时由 RAII 立即归还全部预留。
+                            // Pre-reserve `max_output_bytes` before running the compute closure so peak allocations stay within budget;
+                            // shrink to actual `output.len()` on success, or release in full on error/panic via RAII.
+                            let mut pre_reserved_output =
+                                if let Some(budget_idx) = state.worker_budget_idx {
+                                    match state
+                                        .budget
+                                        .try_reserve_output(budget_idx, max_output_bytes)
+                                    {
+                                        Ok(lease) => Some(lease),
+                                        Err(()) => {
+                                            drop(bytes);
+                                            drop(job_guard.input_lease.take());
+                                            job_guard.finish(JobOutcome::Binary {
+                                                outcome: Err(WorkerError::output_too_large(
+                                                    "native worker output byte budget exceeded",
+                                                )),
+                                                output_lease: None,
+                                                executed: ExecutedOutcome::Failed,
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
                             let cx = WorkerContext {
                                 cancelled: cancel_flag,
                             };
@@ -1556,16 +1728,20 @@ impl Worker {
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     func(bytes, &cx)
                                 }));
-                            // 计算函数已消费并释放输入缓冲区，先归还输入字节预算再申请输出字节预算。
-                            // Input buffer has been consumed and dropped; release input byte lease before reserving output byte budget.
+                            // 计算函数已消费并释放输入缓冲区，先归还输入字节预算，再按结果收缩或释放输出预留。
+                            // Input buffer has been consumed and dropped; release input byte lease before shrinking or releasing the output reservation.
                             drop(job_guard.input_lease.take());
                             let outcome = match raw_result {
-                                Err(_) => JobOutcome::Binary {
-                                    outcome: Err(WorkerError::computation_panicked()),
-                                    output_lease: None,
-                                    executed: ExecutedOutcome::Failed,
-                                },
+                                Err(_) => {
+                                    drop(pre_reserved_output);
+                                    JobOutcome::Binary {
+                                        outcome: Err(WorkerError::computation_panicked()),
+                                        output_lease: None,
+                                        executed: ExecutedOutcome::Failed,
+                                    }
+                                }
                                 Ok(Err(error)) => {
+                                    drop(pre_reserved_output);
                                     if error.code == WorkerErrorCode::Cancelled {
                                         JobOutcome::Binary {
                                             outcome: Err(WorkerError::cancelled()),
@@ -1591,6 +1767,7 @@ impl Worker {
                                 Ok(Ok(output)) => {
                                     if output.len() > max_output_bytes {
                                         drop(output);
+                                        drop(pre_reserved_output);
                                         JobOutcome::Binary {
                                             outcome: Err(WorkerError::output_too_large(
                                                 "native worker output too large",
@@ -1602,36 +1779,19 @@ impl Worker {
                                         decode_frame(&output, BINARY_FLAG_RESPONSE, Some(op_id))
                                     {
                                         drop(output);
+                                        drop(pre_reserved_output);
                                         JobOutcome::Binary {
                                             outcome: Err(frame_error),
                                             output_lease: None,
                                             executed: ExecutedOutcome::Failed,
                                         }
-                                    } else if let Some(budget_idx) = state.worker_budget_idx {
-                                        match state
-                                            .budget
-                                            .try_reserve_output(budget_idx, output.len())
-                                        {
-                                            Ok(output_lease) => JobOutcome::Binary {
-                                                outcome: Ok(output),
-                                                output_lease: Some(output_lease),
-                                                executed: ExecutedOutcome::Ok,
-                                            },
-                                            Err(()) => {
-                                                drop(output);
-                                                JobOutcome::Binary {
-                                                    outcome: Err(WorkerError::output_too_large(
-                                                        "native worker output byte budget exceeded",
-                                                    )),
-                                                    output_lease: None,
-                                                    executed: ExecutedOutcome::Failed,
-                                                }
-                                            }
-                                        }
                                     } else {
+                                        if let Some(lease) = pre_reserved_output.as_mut() {
+                                            lease.shrink_to(output.len());
+                                        }
                                         JobOutcome::Binary {
                                             outcome: Ok(output),
-                                            output_lease: None,
+                                            output_lease: pre_reserved_output,
                                             executed: ExecutedOutcome::Ok,
                                         }
                                     }
@@ -1654,7 +1814,7 @@ impl Worker {
     }
 
     /// 准入与计数在同一锁内；调用方丢弃接收端不取消任务。 / Atomically admits and counts jobs; dropping the reply does not cancel work.
-    fn submit(&self, input: String) -> Result<oneshot::Receiver<Result<String, String>>, String> {
+    fn submit(&self, input: String) -> Result<oneshot::Receiver<DeliveredTextResult>, String> {
         if self.mode != WorkerMode::Text {
             return Err("native worker requires binary call".into());
         }
@@ -1832,13 +1992,15 @@ impl Worker {
             }
             match slot.state {
                 SlotState::Queued => {
+                    let undelivered =
+                        UndeliveredToken::new(Arc::clone(&self.shared.settled_undelivered));
                     queue.unlink_fifo(slot_index);
                     let job = queue.slots[slot_index]
                         .job
                         .take()
                         .expect("queued slot must hold a job");
                     queue.settle_slot(slot_index, TerminalKind::QueuedCancelled);
-                    Some(job)
+                    Some((job, undelivered))
                 }
                 SlotState::Running => {
                     if signal_running && let Some(flag) = slot.cancel_flag.as_ref() {
@@ -1853,7 +2015,7 @@ impl Worker {
                 SlotState::Free | SlotState::Retired => return CancelAck::TooLate,
             }
         };
-        if let Some(job) = removed_job {
+        if let Some((job, undelivered)) = removed_job {
             // 锁外立即释放输入缓冲与输入字节预算，并以 Cancelled 结算结果通道，再唤醒主循环与 drain。
             // Release input buffer and input byte budget outside lock, settle reply with Cancelled, then wake loop and drain.
             let SlotJob {
@@ -1864,7 +2026,7 @@ impl Worker {
             } = job;
             drop(payload);
             drop(input_lease);
-            reply.send_cancelled();
+            reply.send_cancelled(undelivered);
             crate::host_wake::notify_async_result();
             self.shared.changed.notify_waiters();
             return CancelAck::Removed;
@@ -1924,20 +2086,57 @@ impl Worker {
     }
 }
 
+/// Native Worker 在途工作的无重叠分项快照；将排队、执行中、已结算待交付 V8、活跃排空与未退出线程清晰分离。
+/// Non-overlapping breakdown of active Native Worker work separating queued, running, awaiting V8 delivery, active drains, and stopping threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct PendingWorkBreakdown {
+    /// 正在各 Worker FIFO 队列中排队等待执行的任务数（与 `running`、`awaiting_delivery` 互斥）。
+    /// Jobs queued in worker FIFOs awaiting execution (disjoint from `running` and `awaiting_delivery`).
+    pub queued: usize,
+    /// 正在 Worker 线程中执行计算的任务数（与 `queued`、`awaiting_delivery` 互斥）。
+    /// Jobs currently executing on worker threads (disjoint from `queued` and `awaiting_delivery`).
+    pub running: usize,
+    /// 已脱离计算槽位但尚未交付 V8（或尚未由调用方取走/释放）的结果数（与 `queued`、`running` 互斥）。
+    /// Settled job results not yet delivered to V8 or released by callers (disjoint from `queued` and `running`).
+    pub awaiting_delivery: usize,
+    /// 尚未交付完成的 `op_native_worker_drain` 异步调用数（与业务计算任务互斥）。
+    /// In-flight `op_native_worker_drain` async ops awaiting completion delivery (disjoint from compute/delivery jobs).
+    pub active_drains: usize,
+    /// 已关闭准入但操作系统线程尚未退出的 Worker 数量。
+    /// Stopped workers whose OS thread has not yet exited.
+    pub stopping_threads: usize,
+}
+
+#[allow(dead_code)]
+impl PendingWorkBreakdown {
+    /// 返回无重叠的在途工作总数。 / Returns the non-overlapping total of active work items.
+    pub const fn total(&self) -> usize {
+        self.queued
+            + self.running
+            + self.awaiting_delivery
+            + self.active_drains
+            + self.stopping_threads
+    }
+
+    /// 返回是否仍存在尚未完成计算、尚未交付 V8 或尚未退出的工作。
+    /// Returns whether any compute, V8 delivery, drain, or thread exit is still pending.
+    pub const fn has_pending(&self) -> bool {
+        self.total() > 0
+    }
+}
+
 struct DeliveryMetricsState {
-    in_flight: AtomicUsize,
+    active_drains: AtomicUsize,
     installed: AtomicBool,
-    /// 按 Deno op 完成事件释放的在途交付预算队列（仅在安装 `delivery_metrics` 后启用）。
-    /// Queue of in-flight delivery budget guards released by Deno completion events when `delivery_metrics` is installed.
-    async_guards: Mutex<VecDeque<DeliveredBudgetGuard>>,
 }
 
 impl Default for DeliveryMetricsState {
     fn default() -> Self {
         Self {
-            in_flight: AtomicUsize::new(0),
+            active_drains: AtomicUsize::new(0),
             installed: AtomicBool::new(false),
-            async_guards: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -1950,6 +2149,7 @@ pub(crate) struct Registry {
     workers_by_id: HashMap<u32, Arc<Worker>>,
     budget: Arc<ProcessBudget>,
     pending_deliveries: Mutex<HashMap<TaskHandle, PendingBinaryDelivery>>,
+    settled_undelivered: Arc<AtomicUsize>,
     delivery_metrics: Arc<DeliveryMetricsState>,
 }
 
@@ -1961,6 +2161,7 @@ impl Default for Registry {
             workers_by_id: HashMap::new(),
             budget: Arc::new(ProcessBudget::new(ProcessBudgetConfig::default())),
             pending_deliveries: Mutex::new(HashMap::new()),
+            settled_undelivered: Arc::new(AtomicUsize::new(0)),
             delivery_metrics: Arc::new(DeliveryMetricsState::default()),
         }
     }
@@ -1999,6 +2200,7 @@ impl Registry {
         );
         let host_instance_id = NEXT_HOST_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let budget = Arc::new(ProcessBudget::new(budget_config));
+        let settled_undelivered = Arc::new(AtomicUsize::new(0));
         let mut workers = BTreeMap::new();
         let mut workers_by_id = HashMap::new();
         let mut next_worker_id = 1u32;
@@ -2022,6 +2224,7 @@ impl Registry {
                 worker_id,
                 spec,
                 Arc::clone(&budget),
+                Arc::clone(&settled_undelivered),
             )?);
             workers.insert(name, Arc::clone(&worker));
             workers_by_id.insert(worker_id, worker);
@@ -2054,6 +2257,7 @@ impl Registry {
                 Arc::clone(&budget),
                 budget_idx,
                 max_slot_generation,
+                Arc::clone(&settled_undelivered),
             )?);
             workers.insert(name, Arc::clone(&worker));
             workers_by_id.insert(worker_id, worker);
@@ -2065,6 +2269,7 @@ impl Registry {
             workers_by_id,
             budget,
             pending_deliveries: Mutex::new(HashMap::new()),
+            settled_undelivered,
             delivery_metrics: Arc::new(DeliveryMetricsState::default()),
         })
     }
@@ -2075,22 +2280,45 @@ impl Registry {
         self.host_instance_id
     }
 
-    /// 在途统计独立于 TS Promise 生命周期，覆盖计算中、已停未退线程、未取走句柄与待交付 V8 回调。
-    /// Counts active work independently of TS Promise lifetime across compute, unexited stopped threads, unawaited handles, and pending V8 deliveries.
+    /// 返回无重叠的在途工作分项快照，区分排队、执行中、已结算待交付、活跃排空与未退出线程。
+    /// Returns a non-overlapping breakdown of active work across queued, running, awaiting delivery, active drains, and stopping threads.
+    pub fn pending_breakdown(&self) -> PendingWorkBreakdown {
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        let mut stopping_threads = 0usize;
+        for worker in self.workers.values() {
+            let (worker_queued, worker_running, accepting) = {
+                let queue = lock_unpoisoned(&worker.shared.queue);
+                (
+                    queue.queued_count,
+                    usize::from(queue.stats.running),
+                    queue.stats.accepting,
+                )
+            };
+            queued += worker_queued;
+            running += worker_running;
+            stopping_threads += usize::from(!accepting && !worker.exited());
+        }
+        PendingWorkBreakdown {
+            queued,
+            running,
+            awaiting_delivery: self.settled_undelivered.load(Ordering::Acquire),
+            active_drains: self.delivery_metrics.active_drains.load(Ordering::Acquire),
+            stopping_threads,
+        }
+    }
+
+    /// 返回无重叠的在途工作总数（排队 + 运行中 + 已结算待交付 V8 + 活跃排空 + 停止中未退出线程）。
+    /// Returns the non-overlapping total of active work (queued + running + awaiting V8 delivery + active drains + stopping threads).
     pub fn pending(&self) -> usize {
-        self.delivery_metrics.in_flight.load(Ordering::Acquire)
-            + lock_unpoisoned(&self.pending_deliveries).len()
-            + self
-                .workers
-                .values()
-                .map(|worker| {
-                    let (pending, accepting) = {
-                        let queue = lock_unpoisoned(&worker.shared.queue);
-                        (queue.stats.pending, queue.stats.accepting)
-                    };
-                    pending + usize::from(!accepting && !worker.exited())
-                })
-                .sum::<usize>()
+        self.pending_breakdown().total()
+    }
+
+    /// 返回是否仍有未完成计算、未交付 V8 结果或未退出线程（供热更/停机屏障判断）。
+    /// Returns whether any compute, V8 delivery, drain, or worker thread exit is still pending (for hotfix/shutdown barriers).
+    #[allow(dead_code)]
+    pub fn has_pending(&self) -> bool {
+        self.pending_breakdown().has_pending()
     }
 
     /// 停机先关闭所有 worker 准入，已准入任务继续。 / Stops admission before shutdown while accepted work continues.
@@ -2191,94 +2419,24 @@ impl Registry {
         true
     }
 
-    /// Deno 交付回调才释放计数与异步交付预算；Future 完成可能早于 V8 泵，不能用 RAII 代替。
-    /// Counts and holds async delivery budgets until Deno delivers results to V8; future completion may precede the V8 pump.
+    /// 追踪 `op_native_worker_drain` 异步交付生命周期；业务任务的每 Worker 交付预算则由 `GuardedBinaryDelivery`/`GuardedTextDelivery` 的 `ToV8` 精确按所属 `worker_idx` 归还。
+    /// Tracks `op_native_worker_drain` V8 delivery lifetime; per-worker compute delivery budgets are released directly to their owning `worker_idx` via `GuardedBinaryDelivery`/`GuardedTextDelivery` `ToV8`.
     pub fn delivery_metrics(&self) -> deno_core::OpMetricsFactoryFn {
         let metrics = Arc::clone(&self.delivery_metrics);
         metrics.installed.store(true, Ordering::Release);
         Box::new(move |_, _, decl| {
-            let is_binary_await = decl.name == "op_native_worker_await_binary";
-            if !is_binary_await
-                && !matches!(
-                    decl.name,
-                    "op_native_worker_call" | "op_native_worker_drain"
-                )
-            {
+            if decl.name != "op_native_worker_drain" {
                 return None;
             }
             let metrics = Arc::clone(&metrics);
             Some(Rc::new(move |_, event, _| {
                 if event == OpMetricsEvent::Dispatched {
-                    metrics.in_flight.fetch_add(1, Ordering::AcqRel);
+                    metrics.active_drains.fetch_add(1, Ordering::AcqRel);
                 } else {
-                    metrics.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    if is_binary_await
-                        && matches!(
-                            event,
-                            OpMetricsEvent::CompletedAsync | OpMetricsEvent::ErrorAsync
-                        )
-                    {
-                        let guard = lock_unpoisoned(&metrics.async_guards).pop_front();
-                        drop(guard);
-                    }
+                    metrics.active_drains.fetch_sub(1, Ordering::AcqRel);
                 }
             }))
         })
-    }
-}
-
-/// 包装二进制结果等待 Future，区分首次 poll 同步就绪与异步挂起，确保与 Deno op 指标事件精确配对。
-/// Wraps the binary result await future to distinguish poll-1 readiness from async suspension so budget release matches Deno op metrics.
-struct AwaitBinaryFuture {
-    receiver: oneshot::Receiver<DeliveredBinaryResult>,
-    delivery_lease: Option<DeliveryLease>,
-    metrics: Arc<DeliveryMetricsState>,
-    suspended: bool,
-}
-
-impl Future for AwaitBinaryFuture {
-    type Output = Result<Uint8Array, JsErrorBox>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
-        match Pin::new(&mut this.receiver).poll(cx) {
-            Poll::Pending => {
-                this.suspended = true;
-                Poll::Pending
-            }
-            Poll::Ready(ready) => {
-                let delivery_lease = this.delivery_lease.take();
-                let (result, output_lease) = match ready {
-                    Ok(DeliveredBinaryResult {
-                        outcome,
-                        output_lease,
-                    }) => match outcome {
-                        Ok(bytes) => (Ok(bytes.into()), output_lease),
-                        Err(error) => (Err(error.into_js_error()), output_lease),
-                    },
-                    Err(_) => (
-                        Err(WorkerError::unavailable("native worker lost result").into_js_error()),
-                        None,
-                    ),
-                };
-                if this.suspended && this.metrics.installed.load(Ordering::Acquire) {
-                    if let Some(lease) = delivery_lease {
-                        lock_unpoisoned(&this.metrics.async_guards).push_back(
-                            DeliveredBudgetGuard {
-                                _delivery_lease: lease,
-                                _output_lease: output_lease,
-                            },
-                        );
-                    }
-                } else {
-                    // 首次 poll 即就绪（或未接入 metrics）时结果随本次调用直接交到 V8，当场归还预算。
-                    // Ready on poll 1 (or without metrics): result reaches V8 immediately, so release budgets now.
-                    drop(output_lease);
-                    drop(delivery_lease);
-                }
-                Poll::Ready(result)
-            }
-        }
     }
 }
 
@@ -2291,18 +2449,24 @@ fn lookup(state: &OpState, name: &str) -> Result<Arc<Worker>, JsErrorBox> {
 }
 
 #[op2]
-#[string]
 async fn op_native_worker_call(
     state: Rc<RefCell<OpState>>,
     #[string] name: String,
     #[string] input: String,
-) -> Result<String, JsErrorBox> {
+) -> Result<GuardedTextDelivery, JsErrorBox> {
     let worker = lookup(&state.borrow(), &name)?;
     let reply = worker.submit(input).map_err(JsErrorBox::generic)?;
-    reply
-        .await
-        .map_err(|_| JsErrorBox::generic("native worker lost result"))?
-        .map_err(JsErrorBox::generic)
+    let (outcome, undelivered) = match reply.await {
+        Ok(DeliveredTextResult {
+            outcome,
+            undelivered,
+        }) => (outcome.map_err(JsErrorBox::generic), Some(undelivered)),
+        Err(_) => (Err(JsErrorBox::generic("native worker lost result")), None),
+    };
+    Ok(GuardedTextDelivery {
+        outcome,
+        undelivered,
+    })
 }
 
 #[op2]
@@ -2324,24 +2488,43 @@ fn op_native_worker_submit_binary(
 async fn op_native_worker_await_binary(
     state: Rc<RefCell<OpState>>,
     #[serde] handle: TaskHandle,
-) -> Result<Uint8Array, JsErrorBox> {
-    let (pending, metrics) = {
+) -> Result<GuardedBinaryDelivery, JsErrorBox> {
+    let pending = {
         let borrowed = state.borrow();
         let registry = borrowed
             .try_borrow::<Registry>()
             .ok_or_else(|| WorkerError::unavailable("unknown native worker").into_js_error())?;
-        let pending = registry
+        registry
             .take_pending_delivery(handle)
-            .map_err(WorkerError::into_js_error)?;
-        (pending, Arc::clone(&registry.delivery_metrics))
+            .map_err(WorkerError::into_js_error)?
     };
-    AwaitBinaryFuture {
-        receiver: pending.receiver,
-        delivery_lease: Some(pending.delivery_lease),
-        metrics,
-        suspended: false,
-    }
-    .await
+    let PendingBinaryDelivery {
+        receiver,
+        delivery_lease,
+    } = pending;
+    let (outcome, output_lease, undelivered) = match receiver.await {
+        Ok(DeliveredBinaryResult {
+            outcome,
+            output_lease,
+            undelivered,
+        }) => match outcome {
+            Ok(bytes) => (Ok(bytes.into()), output_lease, Some(undelivered)),
+            Err(error) => (Err(error.into_js_error()), output_lease, Some(undelivered)),
+        },
+        Err(_) => (
+            Err(WorkerError::unavailable("native worker lost result").into_js_error()),
+            None,
+            None,
+        ),
+    };
+    Ok(GuardedBinaryDelivery {
+        outcome,
+        guard: Some(DeliveredBudgetGuard::new(
+            delivery_lease,
+            output_lease,
+            undelivered,
+        )),
+    })
 }
 
 #[op2]
@@ -2470,7 +2653,7 @@ mod tests {
         let (lock, cv) = GATE.get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()));
         *lock.lock().unwrap() = true;
         cv.notify_all();
-        assert_eq!(second.await.unwrap().unwrap(), "next");
+        assert_eq!(second.await.unwrap().outcome.unwrap(), "next");
         worker.drain().await;
         let stats = worker.stats();
         assert_eq!(stats.pending, 0);
@@ -2499,7 +2682,7 @@ mod tests {
             wake.recv_timeout(remaining)
                 .expect("a finished job must wake the process loop");
             if let Ok(result) = reply.try_recv() {
-                assert_eq!(result.unwrap(), "ok");
+                assert_eq!(result.outcome.unwrap(), "ok");
                 break;
             }
         }
@@ -2528,6 +2711,7 @@ mod tests {
                 .unwrap()
                 .await
                 .unwrap()
+                .outcome
                 .unwrap_err()
                 .contains("panicked")
         );
@@ -2537,11 +2721,18 @@ mod tests {
                 .unwrap()
                 .await
                 .unwrap()
+                .outcome
                 .unwrap_err()
                 .contains("output too large")
         );
         assert_eq!(
-            worker.submit("ok".into()).unwrap().await.unwrap().unwrap(),
+            worker
+                .submit("ok".into())
+                .unwrap()
+                .await
+                .unwrap()
+                .outcome
+                .unwrap(),
             "ok"
         );
         worker.drain().await;
@@ -2645,6 +2836,7 @@ mod tests {
                 .unwrap()
                 .await
                 .unwrap()
+                .outcome
                 .unwrap_err(),
             "native worker error too large"
         );
@@ -2654,11 +2846,18 @@ mod tests {
                 .unwrap()
                 .await
                 .unwrap()
+                .outcome
                 .unwrap_err(),
             "界".repeat(8)
         );
         assert_eq!(
-            worker.submit("ok".into()).unwrap().await.unwrap().unwrap(),
+            worker
+                .submit("ok".into())
+                .unwrap()
+                .await
+                .unwrap()
+                .outcome
+                .unwrap(),
             "ok"
         );
         worker.drain().await;
@@ -2759,11 +2958,11 @@ mod tests {
             cv.notify_all();
         }
 
-        let first_err = first.await.unwrap().unwrap_err();
+        let first_err = first.await.unwrap().outcome.unwrap_err();
         assert!(first_err.contains("panicked"), "{first_err}");
-        let second_err = second.await.unwrap().unwrap_err();
+        let second_err = second.await.unwrap().outcome.unwrap_err();
         assert!(second_err.contains("terminated"), "{second_err}");
-        let third_err = third.await.unwrap().unwrap_err();
+        let third_err = third.await.unwrap().outcome.unwrap_err();
         assert!(third_err.contains("terminated"), "{third_err}");
 
         tokio::time::timeout(std::time::Duration::from_secs(2), worker.drain())
@@ -2798,13 +2997,18 @@ mod tests {
         })
         .unwrap();
 
-        let ok_res = worker.submit("ok".into()).unwrap().await.unwrap();
+        let ok_res = worker.submit("ok".into()).unwrap().await.unwrap().outcome;
         assert_eq!(ok_res.as_deref(), Ok("done"));
 
-        let err_res = worker.submit("err".into()).unwrap().await.unwrap();
+        let err_res = worker.submit("err".into()).unwrap().await.unwrap().outcome;
         assert_eq!(err_res, Err("business_err".to_string()));
 
-        let panic_res = worker.submit("panic".into()).unwrap().await.unwrap();
+        let panic_res = worker
+            .submit("panic".into())
+            .unwrap()
+            .await
+            .unwrap()
+            .outcome;
         assert!(panic_res.unwrap_err().contains("panicked"));
 
         worker.drain().await;
@@ -2988,8 +3192,8 @@ mod tests {
             Ok(encode_u32_response(op_id, tag))
         }
 
-        // capacity=3，字节预算仅允许同时容纳 3 个 16 字节请求 + 4 条待交付固定开销。
-        // capacity=3, byte budget allows 3x16B inputs + 4 delivery overheads.
+        // capacity=3，字节预算仅允许同时容纳 3 个 16 字节输入 + 运行中 1 项 32B 输出峰值预留 + 4 条待交付固定开销。
+        // capacity=3, byte budget allows 3x16B inputs + 32B pre-reserved running output + 4 delivery overheads.
         let registry = Registry::new_with_binary(
             vec![],
             vec![BinaryWorkerSpec {
@@ -2997,12 +3201,12 @@ mod tests {
                 capacity: 3,
                 max_input_bytes: 32,
                 max_output_bytes: 32,
-                max_in_flight_bytes: 3 * 16 + 4 * DELIVERY_FIXED_OVERHEAD_BYTES,
+                max_in_flight_bytes: 3 * 16 + 32 + 4 * DELIVERY_FIXED_OVERHEAD_BYTES,
                 max_pending_deliveries: 4,
                 compute: gated_compute,
             }],
             ProcessBudgetConfig {
-                max_in_flight_bytes: 3 * 16 + 4 * DELIVERY_FIXED_OVERHEAD_BYTES,
+                max_in_flight_bytes: 3 * 16 + 32 + 4 * DELIVERY_FIXED_OVERHEAD_BYTES,
                 max_pending_deliveries: 4,
             },
         )
@@ -3042,7 +3246,7 @@ mod tests {
         assert_eq!(before.pending_deliveries, 3);
         assert_eq!(
             before.in_flight_bytes,
-            3 * (16 + DELIVERY_FIXED_OVERHEAD_BYTES)
+            3 * (16 + DELIVERY_FIXED_OVERHEAD_BYTES) + 32
         );
 
         // 撤单排队中的 task2：当场返回 Removed，立即释放 1 个计算名额与 16B 输入预算，但待交付预算保留直到消费。
@@ -3056,7 +3260,7 @@ mod tests {
         assert_eq!(after_cancel.pending_deliveries, 3);
         assert_eq!(
             after_cancel.in_flight_bytes,
-            2 * 16 + 3 * DELIVERY_FIXED_OVERHEAD_BYTES
+            2 * 16 + 32 + 3 * DELIVERY_FIXED_OVERHEAD_BYTES
         );
 
         // 利用刚释放的名额与输入预算立刻提交 task4（即使 task2 的取消通知尚未消费！）。
@@ -3073,7 +3277,7 @@ mod tests {
         assert_eq!(after_collect.pending_deliveries, 3);
         assert_eq!(
             after_collect.in_flight_bytes,
-            3 * (16 + DELIVERY_FIXED_OVERHEAD_BYTES)
+            3 * (16 + DELIVERY_FIXED_OVERHEAD_BYTES) + 32
         );
 
         // 再撤单队列中部的 task3（检验链表头/中/尾摘链），随后释放 task1。
@@ -3656,8 +3860,8 @@ mod tests {
             writer.finish()
         }
 
-        // 进程上限：最多 2 条待交付、最多 2 * (DELIVERY_FIXED_OVERHEAD_BYTES + 22) 字节。
-        // Process cap: at most 2 pending deliveries and 2 * (overhead + 22) bytes across workers alpha & beta.
+        // 进程上限：最多 2 条待交付、最多 2 * (DELIVERY_FIXED_OVERHEAD_BYTES + 22) + 22（执行中 1 项输出峰值预留）字节。
+        // Process cap: at most 2 pending deliveries and 2 * (overhead + 22) + 22 (one running output pre-reservation) bytes.
         let one_job_bytes = DELIVERY_FIXED_OVERHEAD_BYTES + 22;
         let registry = Registry::new_with_binary(
             vec![],
@@ -3666,7 +3870,7 @@ mod tests {
                     name: "alpha",
                     capacity: 4,
                     max_input_bytes: 64,
-                    max_output_bytes: 64,
+                    max_output_bytes: 22,
                     max_in_flight_bytes: one_job_bytes * 4,
                     max_pending_deliveries: 2,
                     compute: fast_echo,
@@ -3675,14 +3879,14 @@ mod tests {
                     name: "beta",
                     capacity: 4,
                     max_input_bytes: 64,
-                    max_output_bytes: 64,
-                    max_in_flight_bytes: one_job_bytes,
+                    max_output_bytes: 22,
+                    max_in_flight_bytes: one_job_bytes + 22,
                     max_pending_deliveries: 4,
                     compute: fast_echo,
                 },
             ],
             ProcessBudgetConfig {
-                max_in_flight_bytes: one_job_bytes * 2,
+                max_in_flight_bytes: one_job_bytes * 2 + 22,
                 max_pending_deliveries: 2,
             },
         )
@@ -4025,13 +4229,13 @@ mod tests {
             .unwrap();
         runtime.run_event_loop(Default::default()).await.unwrap();
 
-        // 全部交付与 drain 完成后，pending()、待交付数、在途字节预算与异步交付守卫队列必须严格归零。
-        // After all deliveries and drains complete, pending(), pending_deliveries, in_flight_bytes, and async_guards must all be 0.
+        // 全部交付与 drain 完成后，pending()、待交付数与在途字节预算必须严格归零。
+        // After all deliveries and drains complete, pending(), pending_deliveries, and in_flight_bytes must all be 0.
         let state = runtime.op_state();
         let borrowed = state.borrow();
         let reg = borrowed.borrow::<Registry>();
         assert_eq!(reg.pending(), 0);
-        assert!(lock_unpoisoned(&reg.delivery_metrics.async_guards).is_empty());
+        assert!(!reg.has_pending());
         let budget = reg.budget_snapshot();
         assert_eq!(budget.pending_deliveries, 0);
         assert_eq!(budget.in_flight_bytes, 0);
@@ -4283,7 +4487,7 @@ mod tests {
         let borrowed = state.borrow();
         let reg = borrowed.borrow::<Registry>();
         assert_eq!(reg.pending(), 0);
-        assert!(lock_unpoisoned(&reg.delivery_metrics.async_guards).is_empty());
+        assert!(!reg.has_pending());
         assert_eq!(reg.budget_snapshot().pending_deliveries, 0);
         assert_eq!(reg.budget_snapshot().in_flight_bytes, 0);
     }
@@ -4511,5 +4715,529 @@ mod tests {
         assert_eq!(stats.in_flight_bytes, 0);
         assert_eq!(stats.pending_deliveries, 0);
         assert_eq!(registry.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn binary_output_budget_pre_reserves_max_shrinks_on_completion_and_releases_on_error_and_panic()
+     {
+        static PRE_GATE: OnceLock<(Mutex<(bool, bool)>, Condvar)> = OnceLock::new();
+        static PRE_EXEC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        fn pre_reserve_compute(
+            input: Vec<u8>,
+            _cx: &WorkerContext,
+        ) -> Result<Vec<u8>, WorkerError> {
+            PRE_EXEC_COUNT.fetch_add(1, Ordering::AcqRel);
+            let mut reader = BinaryFrameReader::from_request(&input, None)?;
+            let op_id = reader.header().op_id;
+            let cmd = reader.read_u32()?;
+            reader.finish()?;
+            if cmd == 1 {
+                let (lock, cv) =
+                    PRE_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                drop(cv.wait_while(state, |s| !s.1).unwrap());
+                return Ok(encode_u32_response(op_id, 42));
+            }
+            if cmd == 2 {
+                return Err(WorkerError::invalid_argument("rejected business input"));
+            }
+            panic!("intentional panic to verify output pre-reserve release");
+        }
+
+        let registry = Registry::new_with_binary(
+            vec![],
+            vec![BinaryWorkerSpec {
+                name: "pre-reserve",
+                capacity: 2,
+                max_input_bytes: 64,
+                max_output_bytes: 256,
+                max_in_flight_bytes: 1024,
+                max_pending_deliveries: 4,
+                compute: pre_reserve_compute,
+            }],
+            ProcessBudgetConfig {
+                max_in_flight_bytes: 1024,
+                max_pending_deliveries: 4,
+            },
+        )
+        .unwrap();
+
+        // 1) 运行期间必须已预留完整 max_output_bytes (256B)；返回 16B 小响应后收缩到 16B，消费后归零。
+        // 1) Full max_output_bytes (256B) is reserved while running; shrinks to 16B on completion, then 0 once collected.
+        let req1 = encode_u32_request(1, 1);
+        assert_eq!(req1.len(), 16);
+        let task1 = registry.submit_binary("pre-reserve", &req1).unwrap();
+        let (lock, cv) = PRE_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+        {
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |s| !s.0).unwrap());
+        }
+        assert_eq!(
+            registry.budget_snapshot().in_flight_bytes,
+            DELIVERY_FIXED_OVERHEAD_BYTES + 16 + 256
+        );
+        {
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while registry.workers.get("pre-reserve").unwrap().stats().pending > 0 {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // 计算已完成但尚未消费：输入 16B 已释放，预留的 256B 已收缩到实际响应 16B。
+        // Compute done before consumption: 16B input released, 256B pre-reservation shrunk to actual 16B output.
+        assert_eq!(
+            registry.budget_snapshot().in_flight_bytes,
+            DELIVERY_FIXED_OVERHEAD_BYTES + 16
+        );
+        let out1 = task1.wait().await.unwrap();
+        assert_eq!(out1.len(), 16);
+        assert_eq!(registry.budget_snapshot().in_flight_bytes, 0);
+        assert_eq!(registry.budget_snapshot().pending_deliveries, 0);
+
+        // 2) 业务错误与计算 panic 都必须完整归还预留输出预算。
+        // 2) Both business error and compute panic release the pre-reserved output budget in full.
+        assert_eq!(
+            registry
+                .submit_binary("pre-reserve", &encode_u32_request(2, 2))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap_err()
+                .code,
+            WorkerErrorCode::InvalidArgument
+        );
+        assert_eq!(registry.budget_snapshot().in_flight_bytes, 0);
+        assert_eq!(
+            registry
+                .submit_binary("pre-reserve", &encode_u32_request(3, 3))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap_err()
+                .code,
+            WorkerErrorCode::ComputationPanicked
+        );
+        assert_eq!(registry.budget_snapshot().in_flight_bytes, 0);
+
+        // 3) 剩余字节预算不足以容纳 max_output_bytes 时，计算闭包不得被调用，直接返回 OutputTooLarge 并归零。
+        // 3) When remaining byte budget cannot fit max_output_bytes, compute is never invoked and OutputTooLarge is returned.
+        let before_tight_execs = PRE_EXEC_COUNT.load(Ordering::Acquire);
+        let tight = Registry::new_with_binary(
+            vec![],
+            vec![BinaryWorkerSpec {
+                name: "tight-pre",
+                capacity: 1,
+                max_input_bytes: 32,
+                max_output_bytes: 256,
+                max_in_flight_bytes: DELIVERY_FIXED_OVERHEAD_BYTES + 64,
+                max_pending_deliveries: 2,
+                compute: pre_reserve_compute,
+            }],
+            ProcessBudgetConfig {
+                max_in_flight_bytes: DELIVERY_FIXED_OVERHEAD_BYTES + 64,
+                max_pending_deliveries: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tight
+                .submit_binary("tight-pre", &encode_u32_request(4, 1))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap_err()
+                .code,
+            WorkerErrorCode::OutputTooLarge
+        );
+        assert_eq!(PRE_EXEC_COUNT.load(Ordering::Acquire), before_tight_execs);
+        assert_eq!(tight.budget_snapshot().in_flight_bytes, 0);
+        assert_eq!(tight.budget_snapshot().pending_deliveries, 0);
+
+        registry.workers.get("pre-reserve").unwrap().drain().await;
+        tight.workers.get("tight-pre").unwrap().drain().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v8_interleaved_multi_worker_completions_return_delivery_budget_to_exact_owning_worker()
+    {
+        static SLOW_A_GATE: OnceLock<(Mutex<(bool, bool)>, Condvar)> = OnceLock::new();
+
+        fn slow_worker_a(input: Vec<u8>, _cx: &WorkerContext) -> Result<Vec<u8>, WorkerError> {
+            let mut reader = BinaryFrameReader::from_request(&input, None)?;
+            let op_id = reader.header().op_id;
+            let val = reader.read_u32()?;
+            reader.finish()?;
+            let (lock, cv) =
+                SLOW_A_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cv.notify_all();
+            drop(cv.wait_while(state, |s| !s.1).unwrap());
+            let mut writer = BinaryFrameWriter::response(op_id, 256)?;
+            writer.write_u32(val)?;
+            writer.write_bytes(&[0xAB; 64])?;
+            writer.finish()
+        }
+
+        fn fast_worker_b(input: Vec<u8>, _cx: &WorkerContext) -> Result<Vec<u8>, WorkerError> {
+            let mut reader = BinaryFrameReader::from_request(&input, None)?;
+            let op_id = reader.header().op_id;
+            let val = reader.read_u32()?;
+            reader.finish()?;
+            Ok(encode_u32_response(op_id, val + 100))
+        }
+
+        let workers = Registry::new_with_binary(
+            vec![],
+            vec![
+                BinaryWorkerSpec {
+                    name: "w::slow_a",
+                    capacity: 2,
+                    max_input_bytes: 64,
+                    max_output_bytes: 128,
+                    max_in_flight_bytes: 4096,
+                    max_pending_deliveries: 4,
+                    compute: slow_worker_a,
+                },
+                BinaryWorkerSpec {
+                    name: "w::fast_b",
+                    capacity: 2,
+                    max_input_bytes: 64,
+                    max_output_bytes: 64,
+                    max_in_flight_bytes: 4096,
+                    max_pending_deliveries: 4,
+                    compute: fast_worker_b,
+                },
+            ],
+            ProcessBudgetConfig {
+                max_in_flight_bytes: 8192,
+                max_pending_deliveries: 8,
+            },
+        )
+        .unwrap();
+
+        let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
+            extensions: vec![native_workers::init()],
+            op_metrics_factory_fn: Some(workers.delivery_metrics()),
+            ..Default::default()
+        });
+        runtime.op_state().borrow_mut().put(workers);
+
+        // 先提交并 await 慢速 worker A，再提交并 await 快速 worker B（乱序交错完成）。
+        // Submit and await slow worker A first, then fast worker B (out-of-order completion).
+        runtime
+            .execute_script(
+                "multi-worker-interleave-1",
+                r#"
+                (() => {
+                  const ops = Deno.core.ops;
+                  const reqA = new Uint8Array([
+                    0x02, 0x00, 0x00, 0x00,
+                    0x01, 0x00, 0x00, 0x00,
+                    0x04, 0x00, 0x00, 0x00,
+                    0x07, 0x00, 0x00, 0x00,
+                  ]);
+                  const reqB = new Uint8Array([
+                    0x02, 0x00, 0x00, 0x00,
+                    0x02, 0x00, 0x00, 0x00,
+                    0x04, 0x00, 0x00, 0x00,
+                    0x09, 0x00, 0x00, 0x00,
+                  ]);
+                  globalThis.doneB = false;
+                  globalThis.doneA = false;
+                  const hA = ops.op_native_worker_submit_binary("w::slow_a", reqA);
+                  const hB = ops.op_native_worker_submit_binary("w::fast_b", reqB);
+                  globalThis.pA = ops.op_native_worker_await_binary(hA).then((buf) => {
+                    globalThis.doneA = buf.length === 84;
+                    return buf.length;
+                  });
+                  globalThis.pB = ops.op_native_worker_await_binary(hB).then((buf) => {
+                    globalThis.doneB = buf.length === 16;
+                    return buf.length;
+                  });
+                })();
+                "#,
+            )
+            .unwrap();
+
+        // 等待 worker A 进入阻塞点且 worker B 已完成计算。
+        // Wait until worker A blocks at its gate and worker B finishes computing.
+        let (lock, cv) = SLOW_A_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+        {
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |s| !s.0).unwrap());
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while runtime
+            .op_state()
+            .borrow()
+            .borrow::<Registry>()
+            .workers
+            .get("w::fast_b")
+            .unwrap()
+            .stats()
+            .completed
+            < 1
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+
+        // 在 worker A 仍阻塞期间短暂泵 V8 事件循环，让后提交的 worker B 先交付 V8！
+        // Pump V8 briefly while worker A stays blocked so worker B delivers out-of-order first!
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            runtime.run_event_loop(Default::default()),
+        )
+        .await;
+        runtime
+            .execute_script(
+                "multi-worker-interleave-mid",
+                "if (!globalThis.doneB || globalThis.doneA) throw Error('expected B delivered before A');",
+            )
+            .unwrap();
+
+        // 核对每个 Worker 精确的预算归属：worker B 必须已精确归零，worker A 保持精确的自身在途字节与 1 条待交付！
+        // Verify exact per-worker budget ownership: worker B is 0 while worker A holds its exact own bytes & 1 pending delivery!
+        {
+            let state = runtime.op_state();
+            let borrowed = state.borrow();
+            let reg = borrowed.borrow::<Registry>();
+            let stats_b = reg.workers.get("w::fast_b").unwrap().stats();
+            let stats_a = reg.workers.get("w::slow_a").unwrap().stats();
+            assert_eq!(stats_b.pending_deliveries, 0);
+            assert_eq!(stats_b.in_flight_bytes, 0);
+            assert_eq!(stats_a.pending_deliveries, 1);
+            assert_eq!(
+                stats_a.in_flight_bytes,
+                DELIVERY_FIXED_OVERHEAD_BYTES + 16 + 128
+            );
+            assert_eq!(reg.budget_snapshot().pending_deliveries, 1);
+            assert_eq!(
+                reg.budget_snapshot().in_flight_bytes,
+                DELIVERY_FIXED_OVERHEAD_BYTES + 16 + 128
+            );
+        }
+
+        // 放行 worker A 并完成全部交付与 drain，所有每 Worker 与进程级指标必须归零。
+        // Release worker A and finish delivery + drains; all per-worker and process budgets return to 0.
+        {
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+        runtime.run_event_loop(Default::default()).await.unwrap();
+        runtime
+            .execute_script(
+                "multi-worker-interleave-end",
+                r#"
+                if (!globalThis.doneA || !globalThis.doneB) throw Error('expected both A and B delivered');
+                globalThis.drained = Promise.all([
+                  Deno.core.ops.op_native_worker_drain("w::slow_a"),
+                  Deno.core.ops.op_native_worker_drain("w::fast_b"),
+                ]);
+                "#,
+            )
+            .unwrap();
+        runtime.run_event_loop(Default::default()).await.unwrap();
+
+        let state = runtime.op_state();
+        let borrowed = state.borrow();
+        let reg = borrowed.borrow::<Registry>();
+        assert_eq!(reg.pending(), 0);
+        assert_eq!(
+            reg.workers
+                .get("w::slow_a")
+                .unwrap()
+                .stats()
+                .in_flight_bytes,
+            0
+        );
+        assert_eq!(
+            reg.workers
+                .get("w::slow_a")
+                .unwrap()
+                .stats()
+                .pending_deliveries,
+            0
+        );
+        assert_eq!(
+            reg.workers
+                .get("w::fast_b")
+                .unwrap()
+                .stats()
+                .in_flight_bytes,
+            0
+        );
+        assert_eq!(
+            reg.workers
+                .get("w::fast_b")
+                .unwrap()
+                .stats()
+                .pending_deliveries,
+            0
+        );
+        assert_eq!(reg.budget_snapshot().in_flight_bytes, 0);
+        assert_eq!(reg.budget_snapshot().pending_deliveries, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_pending_breakdown_is_non_overlapping_across_queued_running_delivery_and_drain()
+     {
+        static BREAKDOWN_GATE: OnceLock<(Mutex<(bool, bool)>, Condvar)> = OnceLock::new();
+
+        fn gated_breakdown(input: Vec<u8>, _cx: &WorkerContext) -> Result<Vec<u8>, WorkerError> {
+            let mut reader = BinaryFrameReader::from_request(&input, None)?;
+            let op_id = reader.header().op_id;
+            let tag = reader.read_u32()?;
+            reader.finish()?;
+            if tag == 1 {
+                let (lock, cv) =
+                    BREAKDOWN_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                drop(cv.wait_while(state, |s| !s.1).unwrap());
+            }
+            Ok(encode_u32_response(op_id, tag))
+        }
+
+        let workers = Registry::new_with_binary(
+            vec![],
+            vec![BinaryWorkerSpec {
+                name: "w::breakdown",
+                capacity: 4,
+                max_input_bytes: 64,
+                max_output_bytes: 64,
+                max_in_flight_bytes: 4096,
+                max_pending_deliveries: 8,
+                compute: gated_breakdown,
+            }],
+            ProcessBudgetConfig::default(),
+        )
+        .unwrap();
+
+        let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
+            extensions: vec![native_workers::init()],
+            op_metrics_factory_fn: Some(workers.delivery_metrics()),
+            ..Default::default()
+        });
+        runtime.op_state().borrow_mut().put(workers);
+
+        // 提交 1 个运行中任务（已 await）+ 1 个排队中任务（未 await）：无重叠计数必须精确为 running=1, queued=1, awaiting_delivery=0, total=2！
+        // Submit 1 running (awaited) + 1 queued (un-awaited): non-overlapping breakdown must be running=1, queued=1, awaiting_delivery=0, total=2!
+        runtime
+            .execute_script(
+                "breakdown-1",
+                r#"
+                (() => {
+                  const ops = Deno.core.ops;
+                  const mk = (tag) => new Uint8Array([
+                    0x02, 0x00, 0x00, 0x00,
+                    tag, 0x00, 0x00, 0x00,
+                    0x04, 0x00, 0x00, 0x00,
+                    tag, 0x00, 0x00, 0x00,
+                  ]);
+                  globalThis.h1 = ops.op_native_worker_submit_binary("w::breakdown", mk(1));
+                  globalThis.p1 = ops.op_native_worker_await_binary(globalThis.h1);
+                })();
+                "#,
+            )
+            .unwrap();
+        let (lock, cv) =
+            BREAKDOWN_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+        {
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |s| !s.0).unwrap());
+        }
+        runtime
+            .execute_script(
+                "breakdown-2",
+                r#"
+                const req2 = new Uint8Array([
+                  0x02, 0x00, 0x00, 0x00,
+                  0x02, 0x00, 0x00, 0x00,
+                  0x04, 0x00, 0x00, 0x00,
+                  0x02, 0x00, 0x00, 0x00,
+                ]);
+                globalThis.h2 = Deno.core.ops.op_native_worker_submit_binary("w::breakdown", req2);
+                "#,
+            )
+            .unwrap();
+        {
+            let state = runtime.op_state();
+            let borrowed = state.borrow();
+            let reg = borrowed.borrow::<Registry>();
+            let b = reg.pending_breakdown();
+            assert_eq!(b.running, 1);
+            assert_eq!(b.queued, 1);
+            assert_eq!(b.awaiting_delivery, 0);
+            assert_eq!(b.active_drains, 0);
+            assert_eq!(b.stopping_threads, 0);
+            assert_eq!(reg.pending(), 2);
+            assert!(reg.has_pending());
+        }
+
+        // 放行计算并等待两个任务均算完，但先不泵 V8 且不 await h2：queued=0, running=0, awaiting_delivery=2, total=2！
+        // Release compute until both finish without pumping V8 or awaiting h2: queued=0, running=0, awaiting_delivery=2, total=2!
+        {
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while runtime
+            .op_state()
+            .borrow()
+            .borrow::<Registry>()
+            .workers
+            .get("w::breakdown")
+            .unwrap()
+            .stats()
+            .completed
+            < 2
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        {
+            let state = runtime.op_state();
+            let borrowed = state.borrow();
+            let reg = borrowed.borrow::<Registry>();
+            let b = reg.pending_breakdown();
+            assert_eq!(b.running, 0);
+            assert_eq!(b.queued, 0);
+            assert_eq!(b.awaiting_delivery, 2);
+            assert_eq!(reg.pending(), 2);
+        }
+
+        // 消费 p1（泵 V8）并释放 h2 后，全部归零；再测 drain 完成归零。
+        // Deliver p1 via V8 and release h2 -> breakdown returns to 0; then drain cleanly.
+        runtime.run_event_loop(Default::default()).await.unwrap();
+        runtime
+            .execute_script(
+                "breakdown-3",
+                r#"
+                if (!Deno.core.ops.op_native_worker_release_binary(globalThis.h2)) {
+                  throw Error("expected h2 release");
+                }
+                globalThis.drained = Deno.core.ops.op_native_worker_drain("w::breakdown");
+                "#,
+            )
+            .unwrap();
+        runtime.run_event_loop(Default::default()).await.unwrap();
+
+        let state = runtime.op_state();
+        let borrowed = state.borrow();
+        let reg = borrowed.borrow::<Registry>();
+        assert_eq!(reg.pending_breakdown(), PendingWorkBreakdown::default());
+        assert_eq!(reg.pending(), 0);
+        assert!(!reg.has_pending());
     }
 }

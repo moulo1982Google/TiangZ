@@ -425,10 +425,10 @@ export class ResourceEpochFenceTable {
 
   /**
    * 推进租户的 `authorityEra` 下界（用于备份恢复触发 `RotateAuthorityEra` 后的全量隔离）；
-   * 返回当前表中被新 `era` 覆盖的旧资源下界数量，且不允许向旧 `era` 回退。
+   * 同步清理已被新租户 `era` 下界完全支配的旧 `floors` 项以防长期累积，返回被清理数量，且绝不允许向旧 `era` 回退。
    *
    * Monotonically advances the tenant-wide `authorityEra` floor (for backup-restore era rotation),
-   * immediately fencing all older-era credentials and rejecting any regression.
+   * pruning dominated older-era entries from `floors` while preserving identical fencing semantics and rejecting regression.
    */
   AdvanceAuthorityEra(tenantId: string, newAuthorityEra: bigint): number {
     validateLeaseText(tenantId, "tenantId", MAX_TENANT_ID_BYTES);
@@ -442,8 +442,9 @@ export class ResourceEpochFenceTable {
       );
     }
     let superseded = 0;
-    for (const floor of this.floors.values()) {
+    for (const [key, floor] of this.floors) {
       if (floor.tenantId === tenantId && floor.authorityEra < newAuthorityEra) {
+        this.floors.delete(key);
         superseded += 1;
       }
     }
@@ -452,6 +453,20 @@ export class ResourceEpochFenceTable {
       this.eraAdvancesTotal += 1;
     }
     return superseded;
+  }
+
+  /**
+   * 显式清理已彻底退役资源的单条代次下界，仅删除 `floors` 中的该资源记录，绝不削弱或回退 `tenantEraFloors`。
+   * 仅应在资源生命周期彻底结束且不会再有同代竞争者时调用。
+   *
+   * Explicitly forgets the floor record for a permanently retired resource without ever weakening
+   * or regressing `tenantEraFloors`. Call only after the resource lifecycle has permanently ended.
+   */
+  ForgetFloor(key: ResourceLeaseKey): boolean {
+    validateLeaseText(key.tenantId, "tenantId", MAX_TENANT_ID_BYTES);
+    validateLeaseText(key.resourceType, "resourceType", MAX_RESOURCE_TYPE_BYTES);
+    validateLeaseText(key.resourceId, "resourceId", MAX_RESOURCE_ID_BYTES);
+    return this.floors.delete(formatResourceKey(key));
   }
 
   /**

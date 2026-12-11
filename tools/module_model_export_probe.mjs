@@ -13,6 +13,7 @@ if (!temporary || !modulesDirectory || !path.isAbsolute(temporary) || !path.isAb
   throw new Error("Use the owned Model export check entry point");
 }
 const result = { formatVersion: 1, ok: false, status: "failed", modules: [], nativeExecutionVerified: false, diagnostics: [] };
+let unavailableCall = null;
 try {
   const catalog = await loadGameModuleCatalog({ projectRoot: root, modulesDirectory });
   result.modules = catalog.modules.map(module => ({ id: module.id, version: module.version }));
@@ -34,11 +35,15 @@ try {
   result.ok = true;
   result.status = "passed";
 } catch (error) {
-  const unavailable = error?.code === "tiangz.model.check-unavailable"
-    || (typeof error?.message === "string" && error.message.includes("Native execution is unavailable during Model export checks:"));
+  const explicitlyFailed = error?.status === "failed";
+  const unavailable = !explicitlyFailed && (
+    error?.code === "tiangz.model.check-unavailable"
+    || (unavailableCall !== null && error?.name === "NativeWorkerError" && error?.code === "UNAVAILABLE")
+  );
   result.status = unavailable ? "unavailable" : "failed";
+  const moduleId = error?.moduleId ?? (unavailable ? unavailableCall?.moduleId : undefined);
   result.diagnostics.push({ code: unavailable ? "tiangz.model.check-unavailable" : (error?.code ?? "tiangz.model.load-failed"), message: error?.message ?? String(error),
-    ...(error?.moduleId ? { moduleId: error.moduleId } : {}), ...(error?.exportPath ? { exportPath: error.exportPath } : {}),
+    ...(moduleId ? { moduleId } : {}), ...(error?.exportPath ? { exportPath: error.exportPath } : {}),
     ...(Array.isArray(error?.errors) ? { causes: error.errors.map(item => ({ message: item.text, location: item.location })) } : {}) });
 }
 await writeFile(path.join(temporary, "result.json"), `${JSON.stringify(result)}\n`);
@@ -47,8 +52,11 @@ process.exitCode = result.ok ? 0 : 1;
 /** 绑定名称和方法只从所选模块声明/schema 推导；方法调用始终拒绝，不能伪造 Native 结果。 / Derive declared bindings and reject all Native calls rather than inventing results. */
 async function installNativeCheckBindings(module) {
   const { schema, legacyWorkers, binaryWorkers } = await loadModuleNativeSchema(module);
-  const deny = operation => () => { throw Object.assign(new Error(`Native execution is unavailable during Model export checks: ${module.id}:${operation}`),
-    { code: "tiangz.model.check-unavailable", moduleId: module.id }); };
+  const deny = operation => () => {
+    unavailableCall = { moduleId: module.id, operation };
+    throw Object.assign(new Error(`Native execution is unavailable during Model export checks: ${module.id}:${operation}`),
+      { code: "tiangz.model.check-unavailable", moduleId: module.id });
+  };
   const operations = Object.create(null);
   for (const operation of schema.operations) operations[toNativeCamelCase(operation.name)] = deny(operation.name);
   const globalName = moduleNativeGlobalName(module.id);

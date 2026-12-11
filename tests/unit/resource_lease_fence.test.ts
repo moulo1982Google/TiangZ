@@ -118,7 +118,7 @@ const leasePingRespCodec = {
   },
   decode(bytes: Uint8Array): LeasePingResp {
     const r = new BinaryReader(bytes);
-    const msg: LeasePingResp = { value: 0, error: 0, message: "" };
+    const msg: LeasePingResp = { value: 0 };
     while (!r.eof()) {
       const tag = r.tag();
       if (tag.fieldNo === 1) msg.value = r.uint32();
@@ -197,6 +197,20 @@ class LeaseTestActor extends ActorUnit {
 }
 
 const scenes = new Map<string, LeaseFenceFixtureScene>();
+const legacyScenes = new Map<string, LegacyCapabilityGateScene>();
+
+@entryScene("LegacyCapabilityGateScene")
+class LegacyCapabilityGateScene extends EntryScene {
+  constructor(config: RuntimeEntrySceneConfig) {
+    super(config, [LeaseScenePingRpc, LeaseActorPingRpc], [LeaseActorLatestMoveMsg], {
+      runtimeCapabilities: [],
+    });
+  }
+
+  protected override onStart(): void {
+    legacyScenes.set(this.self.name, this);
+  }
+}
 
 @entryScene("LeaseFenceUnorderedScene")
 class LeaseFenceUnorderedScene extends EntryScene {
@@ -445,9 +459,23 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
     );
 
     // Rotate authorityEra to 2 -> all era=1 credentials (existing & unseen resources) immediately fenced
+    // AND dominated era=1 floors are pruned from `floors` while other tenants stay intact!
+    const otherTenant = makeCredential({
+      tenantId: "tenant-beta",
+      resourceId: "dungeon-99",
+      authorityEra: 1n,
+      epoch: 1n,
+      ownerInstance: "host-beta#1",
+    });
+    table.InstallFloor(otherTenant, 350);
+    expect(table.MetricsSnapshot().trackedResources).toBe(2);
+
     const superseded = table.AdvanceAuthorityEra("tenant-alpha", 2n);
     expect(superseded).toBe(1);
     expect(table.GetTenantAuthorityEraFloor("tenant-alpha")).toBe(2n);
+    expect(table.GetFloor(ep2)).toBeUndefined(); // dominated era=1 floor pruned!
+    expect(table.GetFloor(otherTenant)).toBeDefined(); // other tenant untouched!
+    expect(table.MetricsSnapshot().trackedResources).toBe(1);
     expect(table.CheckFence(ep2).reason).toBe("stale_authority_era");
     expect(
       table.CheckFence(makeCredential({ resourceId: "unseen-map", authorityEra: 1n, epoch: 99n }))
@@ -455,17 +483,23 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
     ).toBe("stale_authority_era");
     expect(() => table.AdvanceAuthorityEra("tenant-alpha", 1n)).toThrow(RpcError);
 
-    // New era=2 credential installs cleanly
+    // New era=2 credential installs cleanly; ForgetFloor removes retired resource floor without weakening tenantEraFloors!
     const era2 = makeCredential({ authorityEra: 2n, epoch: 3n, ownerInstance: "host-c#1" });
     table.InstallFloor(era2, 500);
     expect(table.CheckFence(era2).allowed).toBe(true);
     expect(table.MetricsSnapshot()).toEqual({
-      trackedResources: 1,
-      trackedTenants: 1,
-      floorsInstalledTotal: 3,
+      trackedResources: 2,
+      trackedTenants: 2,
+      floorsInstalledTotal: 4,
       eraAdvancesTotal: 1,
       rejectedTotal: 3,
     });
+    expect(table.ForgetFloor(era2)).toBe(true);
+    expect(table.ForgetFloor(era2)).toBe(false);
+    expect(table.GetFloor(era2)).toBeUndefined();
+    expect(table.GetTenantAuthorityEraFloor("tenant-alpha")).toBe(2n);
+    expect(table.CheckFence(ep2).reason).toBe("stale_authority_era");
+    expect(() => table.ForgetFloor({ tenantId: "", resourceType: "map", resourceId: "1" })).toThrow();
   });
 
   test("EntryScene performs pre-mailbox early rejection and post-await secondary verification", async () => {
@@ -531,7 +565,7 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
       );
       const okBytes = await scene.dispatchLocalCall(validFrame);
       const okReply = leasePingRespCodec.decode(okBytes.subarray(2));
-      expect(okReply.error).toBe(0);
+      expect(okReply.error ?? 0).toBe(0);
       expect(okReply.value).toBe(303);
       expect(scene.sceneApplied).toEqual([303]);
 
@@ -614,24 +648,10 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
       ).toBe(false);
       expect((await runtime.update(false)).outbound).toHaveLength(0);
 
-      // Legacy node without resourceLeaseFenceV1 capability MUST fail closed with CapabilityUnsupported
-      gate.setRuntimeCapabilities([]);
-      expect(() =>
-        gate.installGateLeaseFloor(makeCredential({ authorityEra: 2n, epoch: 3n })),
-      ).toThrow(RpcError);
-      const rejectedByCap = await gate.dispatchLocalCall(
-        encodeResourceLeaseEnvelope({
-          ...makeCredential({ authorityEra: 2n, epoch: 3n }),
-          frame: packFrame(
-            LeaseScenePingRpc.requestCode,
-            leasePingReqCodec.encode({ rpcId: 8, value: 88 }),
-          ),
-        }),
-      );
-      const capResp = leasePingRespCodec.decode(rejectedByCap.subarray(2));
-      expect(capResp.error).toBe(SystemErrCode.CapabilityUnsupported);
+      // EntryScene runtime capabilities are strictly immutable after construction (no public mutable setter!)
+      expect("setRuntimeCapabilities" in gate).toBe(false);
 
-      // Restore capability to check metrics are strictly low-cardinality (zero resourceId/ownerInstance)
+      // Check metrics are strictly low-cardinality (zero resourceId/ownerInstance)
       const leaseMetric = gate.metricsSnapshot().customMetrics.find(
         (m) => m.name === "resource_lease_fence",
       );
@@ -642,6 +662,43 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
       expect(JSON.stringify(leaseMetric)).not.toContain("host-a#1");
     } finally {
       await runtime.stop();
+    }
+
+    // Legacy node constructed without resourceLeaseFenceV1 capability MUST fail closed with CapabilityUnsupported
+    const legacyCfg = {
+      name: "legacy-gate-scene",
+      sceneType: "LegacyCapabilityGateScene",
+      ip: "127.0.0.1",
+      innerIp: "127.0.0.1",
+      port: 12_119,
+    };
+    const legacyRuntime = new ProcessRuntime({
+      process: { name: "legacy-gate-scene" },
+      scenes: [legacyCfg],
+      knownScenes: [legacyCfg],
+      tickMs: 50,
+    });
+    await legacyRuntime.start();
+    try {
+      const legacyGate = legacyScenes.get("legacy-gate-scene")!;
+      expect(legacyGate.getRuntimeCapabilities()).toEqual([]);
+      expect(legacyGate.hasRuntimeCapability(RESOURCE_LEASE_FENCE_CAPABILITY)).toBe(false);
+      expect(() =>
+        legacyGate.installGateLeaseFloor(makeCredential({ authorityEra: 2n, epoch: 3n })),
+      ).toThrow(RpcError);
+      const rejectedByCap = await legacyGate.dispatchLocalCall(
+        encodeResourceLeaseEnvelope({
+          ...makeCredential({ authorityEra: 2n, epoch: 3n }),
+          frame: packFrame(
+            LeaseScenePingRpc.requestCode,
+            leasePingReqCodec.encode({ rpcId: 8, value: 88 }),
+          ),
+        }),
+      );
+      const capResp = leasePingRespCodec.decode(rejectedByCap.subarray(2));
+      expect(capResp.error).toBe(SystemErrCode.CapabilityUnsupported);
+    } finally {
+      await legacyRuntime.stop();
     }
   });
 
@@ -688,7 +745,7 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
       const okCombined = leasePingRespCodec.decode(
         (await scene.dispatchLocalCall(validCombined)).subarray(2),
       );
-      expect(okCombined.error).toBe(0);
+      expect(okCombined.error ?? 0).toBe(0);
       expect(okCombined.value).toBe(42);
 
       // 3. Queue a second ResourceLease -> ActorLocation task inside Actor mailbox while first is suspended;
@@ -1010,7 +1067,7 @@ describe("ResourceLease (29995) envelope, monotonic floor, mailbox/async double-
 
       scene.sceneGate.resolve();
       const inFlightResp = leasePingRespCodec.decode((await inFlight).subarray(2));
-      expect(inFlightResp.error).toBe(0);
+      expect(inFlightResp.error ?? 0).toBe(0);
       expect(inFlightResp.value).toBe(200);
       expect(scene.sceneApplied).toEqual([200]);
     } finally {

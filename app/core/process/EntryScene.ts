@@ -152,6 +152,11 @@ interface PendingLatestActorLocationFrame {
 // 由 EntryScene 的 static 块赋值；必须声明在类之前，避免暂时性死区。 / Assigned by the EntryScene static block; declared before the class to avoid the TDZ.
 let readEntrySceneInternals: (scene: EntryScene) => EntrySceneInternals;
 
+/** EntryScene 构造期只读选项；能力声明仅在构造时确定，运行期不可变以防模块代码动态关闭安全能力。 / Construction-time immutable options for EntryScene so runtime callers cannot disable safety capabilities. */
+export interface EntrySceneOptions {
+  readonly runtimeCapabilities?: readonly string[];
+}
+
 export abstract class EntryScene extends Scene {
   private static readonly MAX_RECYCLED_MAILBOX_TASKS = 64;
   private static readonly MAX_UNORDERED_IN_FLIGHT = 4096;
@@ -294,12 +299,20 @@ export abstract class EntryScene extends Scene {
     protected readonly config: RuntimeEntrySceneConfig,
     knownRpcs: readonly AnyRpcDescriptor[] = getKnownRpcDescriptors(),
     knownMessages: readonly AnyMessageDescriptor[] = getKnownMessageDescriptors(),
+    options?: EntrySceneOptions,
   ) {
     super(new SceneContext(config.processHost, {
       processId: config.process.name,
       sceneId: config.self.name,
       sceneType: config.self.sceneType,
     }));
+    if (options?.runtimeCapabilities !== undefined) {
+      this.#runtimeCapabilities.clear();
+      for (const capability of options.runtimeCapabilities) {
+        const normalized = capability.trim();
+        if (normalized.length > 0) this.#runtimeCapabilities.add(normalized);
+      }
+    }
     this.#latencies = new LatencyRecorder(config.process.observability?.latency);
     const latencyMetrics = this.#latencies.enabled ? this.#latencies : undefined;
     this.ctx = new SceneCallContext(config, config.localRouter, latencyMetrics);
@@ -929,14 +942,6 @@ export abstract class EntryScene extends Scene {
   /** 检查本节点是否支持指定运行时能力。 / Returns true if this node advertises the given runtime capability. */
   hasRuntimeCapability(capability: string): boolean {
     return this.#runtimeCapabilities.has(capability);
-  }
-
-  /** 配置本节点声明的运行时能力集合（供能力协商及旧节点拒绝测试使用）。 / Configures the runtime capabilities advertised by this node (for capability negotiation and legacy-node tests). */
-  setRuntimeCapabilities(capabilities: readonly string[]): void {
-    this.#runtimeCapabilities.clear();
-    for (const capability of capabilities) {
-      this.#runtimeCapabilities.add(capability);
-    }
   }
 
   /** 返回本 Scene 独占的跨机资源代次下界表。 / Returns the instance-owned cross-machine resource epoch floor table. */

@@ -113,6 +113,7 @@ export { SceneMessageHelper } from "./process/SceneMessageHelper";
 export type { ActorLocationTarget } from "./process/ActorLocation";
 export type { SceneCallOptions, SceneSendOptions } from "./process/context";
 export { EntryScene } from "./process/EntryScene";
+export type { EntrySceneOptions } from "./process/EntryScene";
 export {
   CompareResourceLeaseEpoch,
   decodeResourceLeaseEnvelope,

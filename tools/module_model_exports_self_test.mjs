@@ -113,6 +113,19 @@ test("real Core Model export validation, graph identity and bounded probe", asyn
           assert.equal(unavailable.status, "unavailable", JSON.stringify(unavailable));
           assert.equal(unavailable.diagnostics[0].code, "tiangz.model.check-unavailable");
         }
+        // 反例：相同错误文案但无结构化 unavailable 状态（或显式 status="failed"）必须判失败，不得误判为 unavailable。
+        // Negative case: matching message text with status="failed" (or without structured unavailable code) must fail.
+        await writeFile(modelFile, register(`throw Object.assign(new Error("Native execution is unavailable during Model export checks: ${manifest.id}:spoofed"), { status: "failed" });`));
+        const failedWithStatus = await checkModuleModelExports({ modulesDirectory });
+        assert.equal(failedWithStatus.ok, false);
+        assert.equal(failedWithStatus.status, "failed", JSON.stringify(failedWithStatus));
+        assert.notEqual(failedWithStatus.diagnostics[0].code, "tiangz.model.check-unavailable");
+
+        await writeFile(modelFile, register(`throw new Error("Native execution is unavailable during Model export checks: ${manifest.id}:plain");`));
+        const failedPlain = await checkModuleModelExports({ modulesDirectory });
+        assert.equal(failedPlain.ok, false);
+        assert.equal(failedPlain.status, "failed", JSON.stringify(failedPlain));
+        assert.notEqual(failedPlain.diagnostics[0].code, "tiangz.model.check-unavailable");
       } finally { await writeFile(manifestFile, JSON.stringify(manifest)); }
     });
     await t.test("repeated success and failure checks never rewrite inputs", async () => {
