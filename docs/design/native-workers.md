@@ -27,6 +27,7 @@ v0.8 在保留上述字符串 v1 入口的同时，在 `src/native_worker.rs` �
   - `TooLate`（`"tooLate"`）：槽位已空闲/退役、已完成结算，或 `hostInstanceId`/`workerId`/`slotGeneration` 不匹配。
 - **两级 RAII 预算与精确 per-worker 交付释放**：
   - 进程级默认共享预算 `ProcessBudgetConfig`：`max_in_flight_bytes = 64 MiB`、`max_pending_deliveries = 16384`（每条待交付结果另计 `DELIVERY_FIXED_OVERHEAD_BYTES = 64` 字节）；同时受各 Worker 自身 `max_in_flight_bytes` 与 `max_pending_deliveries` 约束。
+  - **配置下界约束与后续校验**：显式配置二进制 Worker 预算时应满足 `max_in_flight_bytes >= max_input_bytes + max_output_bytes + 64`（`DELIVERY_FIXED_OVERHEAD_BYTES`），避免任务在持有输入租约时因 `max_output_bytes` 预留失败而直接以 `OutputTooLarge` 结算且零执行；启动期与生成期强制校验已作为非阻断后续项（P2-N1）登记于 [v0.8 演进验收证据](../testing/v0.8-evolution-verification-20261211.md)。
   - **输入预留**：V8 线程先校验长度并预留输入字节租约再复制字节；计算闭包消费完输入后立即释放输入租约（排队撤单则在摘链后锁外释放）。
   - **输出先预留后收缩**：运行计算闭包前先按 `max_output_bytes` 预留输出峰值额度（`try_reserve_output`）；若剩余预算不足，计算闭包**不会被调用**并直接返回 `[OUTPUT_TOO_LARGE]`。计算返回合法响应帧后立即调用 `OutputByteLease::shrink_to(output.len())` 退还差额；计算出错、超限或 panic 时由 RAII 立即归还全部预留。
   - **精确 per-worker 交付归还**：二进制结果经 `GuardedBinaryDelivery` 携带绑定具体 `worker_idx` 的 `DeliveredBudgetGuard`（内含 `DeliveryLease`、`OutputByteLease`、`UndeliveredToken`），字符串结果经 `GuardedTextDelivery` 携带 `UndeliveredToken`；两者均在 `ToV8::to_v8` 把值真正交付 V8 后（或运行时销毁 Drop 时）精确归还到原 Worker，消除了跨 Worker 交错完成时的 FIFO 配对错位。
