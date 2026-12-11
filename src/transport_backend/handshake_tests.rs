@@ -106,6 +106,7 @@ async fn raw_tcp_keeps_split_length_and_first_frame() {
             mut writer,
             kind,
             first_frame_len,
+            initial_bytes: _,
         })) = timeout(Duration::from_secs(1), accepted)
             .await
             .unwrap()

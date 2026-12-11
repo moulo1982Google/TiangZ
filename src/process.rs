@@ -72,6 +72,10 @@ use crate::transport_backend::{
     EndpointContext, WRITE_BATCH_BYTE_CAPACITY, WRITE_BATCH_FRAME_CAPACITY, create_io_backend,
     stop_endpoints, try_queue_connection_batch,
 };
+use tiangz_transport::buffer_budget::BufferReservation;
+use tiangz_transport::external_wire_codec::{
+    BroadcastEncodeCache, OutboundEncodeError, OutboundEncodeResult,
+};
 
 const DEFAULT_PROCESS_EVENT_QUEUE_CAPACITY: usize = 4096;
 const PROCESS_CONTROL_QUEUE_DIVISOR: usize = 4;
@@ -386,6 +390,10 @@ pub(crate) struct ProcessQueueStats {
     outbound_recipients: AtomicU64,
     outbound_bridge_bytes: AtomicU64,
     outbound_logical_bytes: AtomicU64,
+    external_broadcast_cache_hits: AtomicU64,
+    external_broadcast_cache_misses: AtomicU64,
+    external_broadcast_non_shareable_encodes: AtomicU64,
+    external_codec_encode_failures: AtomicU64,
     inbound_frames: AtomicU64,
     host_completions: AtomicU64,
     disconnects: AtomicU64,
@@ -456,6 +464,10 @@ impl ProcessQueueStats {
             outbound_recipients: AtomicU64::default(),
             outbound_bridge_bytes: AtomicU64::default(),
             outbound_logical_bytes: AtomicU64::default(),
+            external_broadcast_cache_hits: AtomicU64::default(),
+            external_broadcast_cache_misses: AtomicU64::default(),
+            external_broadcast_non_shareable_encodes: AtomicU64::default(),
+            external_codec_encode_failures: AtomicU64::default(),
             inbound_frames: AtomicU64::default(),
             host_completions: AtomicU64::default(),
             disconnects: AtomicU64::default(),
@@ -2047,6 +2059,18 @@ fn run_microtasks_in_event_loop(
     runtime.v8_isolate().perform_microtask_checkpoint();
 }
 
+/// 移除 writer 后同步清理其外部编解码会话在途 RPC 关联并通知连接关闭。
+/// Synchronously clears pending external RPC correlations on disconnect and signals writer shutdown.
+fn close_connection_writer(writer: ConnectionWriter) {
+    if let Some(codec_session) = &writer.external_codec {
+        codec_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .on_disconnect();
+    }
+    let _ = writer.shutdown_tx.send(true);
+}
+
 /// TS 请求的关闭排在本轮帧之后；连接仍有暂存时延后到暂存交付完（或超期）再关闭。
 /// TS close requests follow this round's frames; a connection still holding a spill closes once it is delivered (or stalls).
 fn close_requested_connections(
@@ -2066,7 +2090,7 @@ fn close_requested_connections(
             continue;
         }
         if let Some(writer) = writers.remove(&connection_id) {
-            let _ = writer.shutdown_tx.send(true);
+            close_connection_writer(writer);
         }
     }
 }
@@ -2074,7 +2098,7 @@ fn close_requested_connections(
 fn shutdown_all_connections(writers: &ConnectionWriters) {
     let mut writers = writers.lock().unwrap_or_else(|error| error.into_inner());
     for (_, writer) in writers.drain() {
-        let _ = writer.shutdown_tx.send(true);
+        close_connection_writer(writer);
     }
 }
 
@@ -2113,24 +2137,39 @@ fn spills_on(error: ConnectionQueueError) -> bool {
     )
 }
 
+#[derive(Default)]
+struct StagedConnectionFrames {
+    frames: Vec<Bytes>,
+    bytes: usize,
+    reservation: Option<BufferReservation>,
+}
+
 /// 把一个连接的帧按顺序交给写队列；已有暂存或队列暂满时其余帧进入暂存，保持顺序。
+/// 若来自 `aggregate_by_connection` 暂存路径，按批精确衔接归还暂存预留防止双重计费。
 /// Hands one connection's frames to its write queue in order; with an existing spill or a momentarily full queue
-/// the rest go to the spill, preserving order.
+/// the rest go to the spill, preserving order. Releases staging reservations per batch to avoid double-charging.
 fn deliver_connection_frames(
     connection_id: u64,
     writer: &ConnectionWriter,
     frames: Vec<Bytes>,
+    mut staged_bytes: usize,
+    mut staged_reservation: Option<BufferReservation>,
     spills: &mut OutboundSpills,
     queue_stats: &ProcessQueueStats,
 ) -> std::result::Result<(), ConnectionQueueError> {
-    let spill = |spills: &mut OutboundSpills, frames: Vec<Bytes>| {
+    let spill = |spills: &mut OutboundSpills,
+                 frames: Vec<Bytes>,
+                 staged_reservation: &mut Option<BufferReservation>| {
+        // 先归还本连接剩余暂存预留再移交 OutboundSpills，避免双重计费。
+        // Release remaining staging reservation right before handing ownership to OutboundSpills.
+        let _ = staged_reservation.take();
         if spills.push(connection_id, writer, frames)? {
             queue_stats.outbound_spills.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     };
     if spills.contains(connection_id) {
-        return spill(spills, frames);
+        return spill(spills, frames, &mut staged_reservation);
     }
     let mut frames = frames.into_iter().peekable();
     while frames.peek().is_some() {
@@ -2146,10 +2185,23 @@ fn deliver_connection_frames(
             bytes += frame.len();
             batch.push(frames.next().unwrap());
         }
+        if let Some(reservation) = staged_reservation.as_mut() {
+            staged_bytes = staged_bytes.saturating_sub(bytes);
+            if staged_bytes == 0 {
+                staged_reservation = None;
+            } else {
+                let shrunk = reservation.try_resize(staged_bytes);
+                debug_assert!(shrunk, "shrinking BufferReservation must never fail");
+            }
+        }
         match try_queue_connection_batch(writer, ConnectionWriteBatch::from_frames(batch.clone())) {
             Ok(()) => {}
             Err(error) if spills_on(error) => {
-                return spill(spills, batch.into_iter().chain(frames).collect());
+                return spill(
+                    spills,
+                    batch.into_iter().chain(frames).collect(),
+                    &mut staged_reservation,
+                );
             }
             Err(error) => return Err(error),
         }
@@ -2177,7 +2229,7 @@ fn flush_outbound(
         .map(|batch| batch.connection_ids.len())
         .sum::<usize>()
         > WRITE_BATCH_FRAME_CAPACITY;
-    let mut frames_by_connection = HashMap::<u64, Vec<Bytes>>::new();
+    let mut frames_by_connection = HashMap::<u64, StagedConnectionFrames>::new();
     for batch in outbound {
         let frame_len = batch.frame.len();
         let recipient_count = batch.connection_ids.len() as u64;
@@ -2192,37 +2244,135 @@ fn flush_outbound(
             (frame_len as u64).saturating_mul(recipient_count),
             Ordering::Relaxed,
         );
+        let mut broadcast_cache = BroadcastEncodeCache::new();
+        let recipient_total = batch.connection_ids.len();
         for connection_id in batch.connection_ids {
+            if failed_connections.contains_key(&connection_id) {
+                continue;
+            }
+            let Some(writer) = writers.get(&connection_id) else {
+                continue;
+            };
+            let wire_frame = match &writer.external_codec {
+                None => {
+                    if recipient_total > 1 {
+                        broadcast_cache.passthrough_deliveries =
+                            broadcast_cache.passthrough_deliveries.saturating_add(1);
+                    }
+                    batch.frame.clone()
+                }
+                Some(codec_session) => {
+                    let mut guard = codec_session
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    match broadcast_cache.encode_for_session(
+                        &mut guard,
+                        &batch.frame,
+                        recipient_total,
+                        &writer.process_buffer_budget,
+                    ) {
+                        Ok(OutboundEncodeResult::Frame(wire)) => wire,
+                        Ok(OutboundEncodeResult::DropExpiredRpc) => {
+                            tracing::debug!(
+                                target: "tiangz::transport",
+                                connection_id,
+                                "dropped outbound reply whose external RPC correlation expired"
+                            );
+                            continue;
+                        }
+                        Err(OutboundEncodeError::ProcessByteLimit) => {
+                            frames_by_connection.remove(&connection_id);
+                            failed_connections
+                                .entry(connection_id)
+                                .or_insert(ConnectionQueueError::ProcessByteLimit);
+                            continue;
+                        }
+                        Err(OutboundEncodeError::Codec(reason)) => {
+                            queue_stats
+                                .external_codec_encode_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                target: "tiangz::transport",
+                                connection_id,
+                                %reason,
+                                "closing connection: external wire codec outbound encode failed"
+                            );
+                            frames_by_connection.remove(&connection_id);
+                            failed_connections
+                                .entry(connection_id)
+                                .or_insert(ConnectionQueueError::CodecEncodeFailed);
+                            continue;
+                        }
+                    }
+                }
+            };
             if aggregate_by_connection {
-                frames_by_connection
-                    .entry(connection_id)
-                    .or_default()
-                    .push(batch.frame.clone());
-            } else if !failed_connections.contains_key(&connection_id)
-                && let Some(writer) = writers.get(&connection_id)
-                && let Err(error) = deliver_connection_frames(
-                    connection_id,
-                    writer,
-                    vec![batch.frame.clone()],
-                    spills,
-                    queue_stats,
-                )
-            {
+                let staged = frames_by_connection.entry(connection_id).or_default();
+                let next_bytes = staged.bytes.saturating_add(wire_frame.len());
+                let reserved = match &mut staged.reservation {
+                    Some(reservation) => reservation.try_resize(next_bytes),
+                    None => match writer.process_buffer_budget.try_reserve(next_bytes) {
+                        Some(reservation) => {
+                            staged.reservation = Some(reservation);
+                            true
+                        }
+                        None => false,
+                    },
+                };
+                if !reserved {
+                    frames_by_connection.remove(&connection_id);
+                    failed_connections
+                        .entry(connection_id)
+                        .or_insert(ConnectionQueueError::ProcessByteLimit);
+                    continue;
+                }
+                staged.bytes = next_bytes;
+                staged.frames.push(wire_frame);
+            } else if let Err(error) = deliver_connection_frames(
+                connection_id,
+                writer,
+                vec![wire_frame],
+                0,
+                None,
+                spills,
+                queue_stats,
+            ) {
                 failed_connections.entry(connection_id).or_insert(error);
             }
         }
+        if broadcast_cache.cache_hits > 0 {
+            queue_stats
+                .external_broadcast_cache_hits
+                .fetch_add(broadcast_cache.cache_hits, Ordering::Relaxed);
+        }
+        if broadcast_cache.cache_misses > 0 {
+            queue_stats
+                .external_broadcast_cache_misses
+                .fetch_add(broadcast_cache.cache_misses, Ordering::Relaxed);
+        }
+        if broadcast_cache.non_shareable_encodes > 0 {
+            queue_stats
+                .external_broadcast_non_shareable_encodes
+                .fetch_add(broadcast_cache.non_shareable_encodes, Ordering::Relaxed);
+        }
     }
 
-    for (connection_id, frames) in frames_by_connection {
+    for (connection_id, staged) in frames_by_connection {
         if failed_connections.contains_key(&connection_id) {
             continue;
         }
         let Some(writer) = writers.get(&connection_id) else {
             continue;
         };
-        if let Err(error) =
-            deliver_connection_frames(connection_id, writer, frames, spills, queue_stats)
-        {
+        if let Err(error) = deliver_connection_frames(
+            connection_id,
+            writer,
+            staged.frames,
+            staged.bytes,
+            staged.reservation,
+            spills,
+            queue_stats,
+        ) {
             failed_connections.entry(connection_id).or_insert(error);
         }
     }
@@ -2232,7 +2382,7 @@ fn flush_outbound(
             && !spills.contains(connection_id)
             && let Some(writer) = writers.remove(&connection_id)
         {
-            let _ = writer.shutdown_tx.send(true);
+            close_connection_writer(writer);
         }
     }
 
@@ -2241,13 +2391,16 @@ fn flush_outbound(
     for (connection_id, error) in failed_connections {
         spills.remove(connection_id);
         if let Some(writer) = writers.remove(&connection_id) {
-            let _ = writer.shutdown_tx.send(true);
+            close_connection_writer(writer);
             if error == ConnectionQueueError::Closed {
                 tracing::debug!(target: "tiangz::transport", connection_id,
                     "removing connection whose outbound receiver is closed");
             } else if error == ConnectionQueueError::ProcessByteLimit {
                 tracing::warn!(target: "tiangz::transport", connection_id, reason = %error,
                     "closing connection: shared process outbound payload budget exceeded");
+            } else if error == ConnectionQueueError::CodecEncodeFailed {
+                tracing::warn!(target: "tiangz::transport", connection_id, reason = %error,
+                    "closing connection: external wire codec outbound encode failed");
             } else {
                 queue_stats
                     .slow_client_disconnects
@@ -2433,6 +2586,7 @@ mod tests {
                     shutdown_tx,
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
                     queued_frames: Arc::new(AtomicUsize::new(0)),
+                    external_codec: None,
                 },
             );
             receivers.push(receiver);
@@ -2723,6 +2877,7 @@ mod tests {
                 queued_bytes: Arc::clone(&queued),
                 queued_frames: Arc::new(AtomicUsize::new(0)),
                 shutdown_tx,
+                external_codec: None,
             },
         );
         (writers, queued, receiver, shutdown_rx)
@@ -2868,6 +3023,7 @@ mod tests {
                     queued_bytes: Arc::clone(&queued_bytes),
                     queued_frames: Arc::clone(&queued_frames),
                     shutdown_tx,
+                    external_codec: None,
                 },
             );
             let stats = ProcessQueueStats::default();
@@ -2904,6 +3060,7 @@ mod tests {
                 queued_bytes: Arc::new(AtomicUsize::new(0)),
                 queued_frames: Arc::new(AtomicUsize::new(0)),
                 shutdown_tx,
+                external_codec: None,
             },
         );
 
@@ -2934,6 +3091,7 @@ mod tests {
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     shutdown_tx,
+                    external_codec: None,
                 },
             );
         }
@@ -2962,6 +3120,411 @@ mod tests {
     }
 
     #[test]
+    fn outbound_codec_encode_failure_closes_only_offending_connection_and_clears_rpcs() {
+        use tiangz_transport::external_wire_codec::{
+            EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalEndpointAudience, ExternalTransportKind,
+            ExternalWireCodecConfig, encode_external_envelope_v1_client,
+            encode_standard_tiangz_frame, resolve_external_wire_codec,
+        };
+
+        let small_codec = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+                max_wire_frame_bytes: Some(16),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Tcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .unwrap();
+        let normal_codec = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+                max_wire_frame_bytes: Some(256),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Tcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .unwrap();
+
+        let stats = ProcessQueueStats::default();
+        let small_session = Arc::new(Mutex::new(small_codec.create_session(1)));
+        let normal_session = Arc::new(Mutex::new(normal_codec.create_session(2)));
+        // 在受限连接上先挂起一条 RPC 关联，验证编码失败关闭时自动归还关联项。
+        let pending_req = encode_external_envelope_v1_client(10_001, Some(555), b"", false);
+        small_session
+            .lock()
+            .unwrap()
+            .decode_inbound(&pending_req, &stats.ingress_buffers)
+            .unwrap();
+        assert_eq!(small_session.lock().unwrap().pending_rpc_count(), 1);
+
+        let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, _rx1) = tokio_mpsc::channel(4);
+        let (tx2, mut rx2) = tokio_mpsc::channel(4);
+        let (sh1, sh1_rx) = watch::channel(false);
+        let (sh2, sh2_rx) = watch::channel(false);
+        writers.lock().unwrap().insert(
+            1,
+            ConnectionWriter {
+                process_buffer_budget: stats.outbound_buffers.clone(),
+                sender: tx1,
+                queued_bytes: Arc::new(AtomicUsize::new(0)),
+                queued_frames: Arc::new(AtomicUsize::new(0)),
+                shutdown_tx: sh1,
+                external_codec: Some(Arc::clone(&small_session)),
+            },
+        );
+        writers.lock().unwrap().insert(
+            2,
+            ConnectionWriter {
+                process_buffer_budget: stats.outbound_buffers.clone(),
+                sender: tx2,
+                queued_bytes: Arc::new(AtomicUsize::new(0)),
+                queued_frames: Arc::new(AtomicUsize::new(0)),
+                shutdown_tx: sh2,
+                external_codec: Some(Arc::clone(&normal_session)),
+            },
+        );
+
+        // 广播 32 字节标准推送：连接 1 超过 maxWireFrameBytes=16 失败关闭并清 RPC；连接 2 正常收到。
+        let big_push = Bytes::from(encode_standard_tiangz_frame(10_099, None, &[0x77; 30]));
+        flush_outbound(
+            vec![BinaryOutboundBatch {
+                connection_ids: vec![1, 2],
+                frame: big_push,
+            }],
+            &writers,
+            &stats,
+            &mut OutboundSpills::new(Duration::ZERO),
+        )
+        .unwrap();
+
+        assert!(!writers.lock().unwrap().contains_key(&1));
+        assert!(*sh1_rx.borrow());
+        assert_eq!(small_session.lock().unwrap().pending_rpc_count(), 0);
+        assert!(writers.lock().unwrap().contains_key(&2));
+        assert!(!*sh2_rx.borrow());
+        assert!(rx2.try_recv().is_ok());
+        assert_eq!(
+            stats.external_codec_encode_failures.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(stats.slow_client_disconnects.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn aggregated_non_shareable_broadcast_enforces_process_outbound_budget_and_zeros_after_drain() {
+        use tiangz_transport::external_wire_codec::{
+            ExternalEndpointAudience, ExternalTransportKind, ExternalWireCodecConfig,
+            SESSION_STATEFUL_V1_CODEC_ID, decode_session_stateful_v1_client,
+            encode_session_stateful_v1_client, encode_standard_tiangz_frame,
+            resolve_external_wire_codec,
+        };
+
+        // 80 个不可共享会话连接 (> WRITE_BATCH_FRAME_CAPACITY=64)，强制走 aggregate_by_connection 路径。
+        // 标准广播帧 18 字节，每条 session-stateful-v1 编码后 30 字节；进程出站总预算仅 600 字节。
+        let network = crate::config::ProcessNetworkConfig {
+            max_outbound_buffered_bytes: 600,
+            ..Default::default()
+        };
+        let stats = ProcessQueueStats::with_network_limits(128, &network);
+        let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+        let resolved = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: SESSION_STATEFUL_V1_CODEC_ID.into(),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Tcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .unwrap();
+
+        let mut sessions = Vec::new();
+        let mut receivers = Vec::new();
+        let mut shutdowns = Vec::new();
+        let mut all_ids = Vec::new();
+        for id in 1..=80_u64 {
+            let session = Arc::new(Mutex::new(resolved.create_session(id)));
+            // 每连接预置一条在途 RPC，验证超预算关闭的连接会立即清理关联表。
+            let req = encode_session_stateful_v1_client(0x1234, 1, 10_001, Some(id + 1000), b"");
+            session
+                .lock()
+                .unwrap()
+                .decode_inbound(&req, &stats.ingress_buffers)
+                .unwrap();
+            assert_eq!(session.lock().unwrap().pending_rpc_count(), 1);
+
+            let (tx, rx) = tokio_mpsc::channel(4);
+            let (sh_tx, sh_rx) = watch::channel(false);
+            writers.lock().unwrap().insert(
+                id,
+                ConnectionWriter {
+                    process_buffer_budget: stats.outbound_buffers.clone(),
+                    sender: tx,
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    shutdown_tx: sh_tx,
+                    external_codec: Some(Arc::clone(&session)),
+                },
+            );
+            sessions.push((id, session));
+            receivers.push((id, rx));
+            shutdowns.push((id, sh_rx));
+            all_ids.push(id);
+        }
+
+        let broadcast = Bytes::from(encode_standard_tiangz_frame(10_500, None, &[0x5A; 16]));
+        flush_outbound(
+            vec![BinaryOutboundBatch {
+                connection_ids: all_ids,
+                frame: broadcast,
+            }],
+            &writers,
+            &stats,
+            &mut OutboundSpills::new(Duration::ZERO),
+        )
+        .unwrap();
+
+        let remaining_writers = writers.lock().unwrap().len();
+        // 19 * 30 = 570；第 20 连接编码需同时驻留 570 + 18 + 30 = 618 > 600，在暂存阶段即被立即截断。
+        assert_eq!(remaining_writers, 19);
+        assert_eq!(
+            stats.outbound_buffers.snapshot().used_bytes,
+            (remaining_writers * 30) as u64
+        );
+        assert!(stats.outbound_buffers.snapshot().used_bytes <= 600);
+        assert!(stats.outbound_buffers.snapshot().rejections >= 61);
+        assert_eq!(stats.slow_client_disconnects.load(Ordering::Relaxed), 0);
+
+        for ((id, session), (_, mut rx)) in sessions.iter().zip(receivers) {
+            let survived = writers.lock().unwrap().contains_key(id);
+            let shutdown_rx = &shutdowns.iter().find(|(sid, _)| sid == id).unwrap().1;
+            if survived {
+                assert!(!*shutdown_rx.borrow());
+                assert_eq!(session.lock().unwrap().pending_rpc_count(), 1);
+                let batch = rx.try_recv().unwrap();
+                assert_eq!(batch.frames.len(), 1);
+                let decoded = decode_session_stateful_v1_client(&batch.frames[0]).unwrap();
+                assert_eq!(decoded.session_tag, session.lock().unwrap().session_tag());
+                assert_eq!(decoded.msgcode, 10_500);
+                assert_eq!(decoded.body, vec![0x5A; 16]);
+            } else {
+                assert!(*shutdown_rx.borrow());
+                assert_eq!(session.lock().unwrap().pending_rpc_count(), 0);
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        // 所有接收批次已消费释放，进程出站预算精确归零。
+        assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+        assert_eq!(stats.ingress_buffers.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn aggregated_handoff_to_queue_and_spill_avoids_double_charging_under_exact_budget() {
+        use tiangz_transport::external_wire_codec::{
+            EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalEndpointAudience, ExternalTransportKind,
+            ExternalWireCodecConfig, decode_external_envelope_v1_client,
+            encode_standard_tiangz_frame, resolve_external_wire_codec,
+        };
+
+        // 70 个可共享 external-envelope-v1 连接 (> WRITE_BATCH_FRAME_CAPACITY=64)，其中连接 1 写队列已满迫使其
+        // 从 aggregate_by_connection 暂存预留直接移交 OutboundSpills。
+        // 标准帧 12 字节，编码线帧 16 字节。批内同时驻留峰值 = 16(cache) + 70*16(staged) + 12(首条编码标准帧，首条前 staged=0)。
+        // 预算精确设为 16 + 70 * 16 = 1136 字节：任何移交队列或移交 spills 的双重计费都会立刻触发 ProcessByteLimit！
+        let wire_len = 16_usize;
+        let conn_count = 70_usize;
+        let exact_budget = wire_len + conn_count * wire_len;
+        let network = crate::config::ProcessNetworkConfig {
+            max_outbound_buffered_bytes: exact_budget,
+            ..Default::default()
+        };
+        let stats = ProcessQueueStats::with_network_limits(128, &network);
+        let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+        let mut spills = OutboundSpills::new(Duration::from_secs(10));
+        let resolved = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Tcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .unwrap();
+
+        let mut receivers = Vec::new();
+        let mut all_ids = Vec::new();
+        for id in 1..=(conn_count as u64) {
+            let session = Arc::new(Mutex::new(resolved.create_session(id)));
+            let (tx, rx) = tokio_mpsc::channel(1);
+            let (sh_tx, _sh_rx) = watch::channel(false);
+            let queued_bytes = Arc::new(AtomicUsize::new(if id == 1 {
+                CONNECTION_OUTBOUND_BYTE_CAPACITY
+            } else {
+                0
+            }));
+            writers.lock().unwrap().insert(
+                id,
+                ConnectionWriter {
+                    process_buffer_budget: stats.outbound_buffers.clone(),
+                    sender: tx,
+                    queued_bytes,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    shutdown_tx: sh_tx,
+                    external_codec: Some(session),
+                },
+            );
+            receivers.push((id, rx));
+            all_ids.push(id);
+        }
+
+        let broadcast = Bytes::from(encode_standard_tiangz_frame(10_501, None, &[0x42; 10]));
+        flush_outbound(
+            vec![BinaryOutboundBatch {
+                connection_ids: all_ids,
+                frame: broadcast,
+            }],
+            &writers,
+            &stats,
+            &mut spills,
+        )
+        .unwrap();
+
+        // 70 个连接全部存活（1 次缓存 miss + 69 次命中），连接 1 精准移交 spills 且零拒绝。
+        assert_eq!(writers.lock().unwrap().len(), conn_count);
+        assert!(spills.contains(1));
+        assert_eq!(spills.spilled_bytes(), wire_len);
+        assert_eq!(
+            stats
+                .external_broadcast_cache_misses
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            stats.external_broadcast_cache_hits.load(Ordering::Relaxed),
+            (conn_count - 1) as u64
+        );
+        // 缓存作用域结束已释放 16 字节，当前仅占 70 * 16 = 1120 字节（69 在写队列 + 1 在 spills）。
+        assert_eq!(
+            stats.outbound_buffers.snapshot().used_bytes,
+            (conn_count * wire_len) as u64
+        );
+        assert_eq!(stats.outbound_buffers.snapshot().rejections, 0);
+
+        // 释放连接 1 写队列占用后补交 spills，所有连接收齐帧后出站预算精确归零。
+        writers
+            .lock()
+            .unwrap()
+            .get(&1)
+            .unwrap()
+            .queued_bytes
+            .store(0, Ordering::Relaxed);
+        flush_outbound(Vec::new(), &writers, &stats, &mut spills).unwrap();
+        assert!(spills.is_empty());
+        for (_, mut rx) in receivers {
+            let batch = rx.try_recv().unwrap();
+            assert_eq!(batch.frames.len(), 1);
+            assert_eq!(
+                decode_external_envelope_v1_client(&batch.frames[0]).unwrap(),
+                (10_501, None, vec![0x42; 10])
+            );
+        }
+        assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn active_close_and_shutdown_paths_clear_pending_external_rpc_correlations() {
+        use tiangz_transport::external_wire_codec::{
+            EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalEndpointAudience, ExternalTransportKind,
+            ExternalWireCodecConfig, encode_external_envelope_v1_client,
+            encode_standard_tiangz_frame, resolve_external_wire_codec,
+        };
+
+        let stats = ProcessQueueStats::new(16);
+        let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+        let mut spills = OutboundSpills::new(Duration::from_secs(10));
+        let resolved = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Tcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .unwrap();
+
+        let make_conn = |id: u64, channel_cap: usize| {
+            let session = Arc::new(Mutex::new(resolved.create_session(id)));
+            let req =
+                encode_external_envelope_v1_client(10_001, Some(id + 500), b"\x0a\x02hi", false);
+            session
+                .lock()
+                .unwrap()
+                .decode_inbound(&req, &stats.ingress_buffers)
+                .unwrap();
+            assert_eq!(session.lock().unwrap().pending_rpc_count(), 1);
+            let (tx, rx) = tokio_mpsc::channel(channel_cap);
+            let (sh_tx, sh_rx) = watch::channel(false);
+            writers.lock().unwrap().insert(
+                id,
+                ConnectionWriter {
+                    process_buffer_budget: stats.outbound_buffers.clone(),
+                    sender: tx,
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    shutdown_tx: sh_tx,
+                    external_codec: Some(Arc::clone(&session)),
+                },
+            );
+            (session, rx, sh_rx)
+        };
+
+        // 1. close_requested_connections 立即关闭并清空关联表。
+        let (s1, _rx1, sh1) = make_conn(1, 2);
+        close_requested_connections(vec![1], &writers, &mut spills);
+        assert!(*sh1.borrow());
+        assert_eq!(s1.lock().unwrap().pending_rpc_count(), 0);
+
+        // 2. retry.drained_closes：有暂存帧时延后关闭，补交排空后同步清空关联表。
+        let (s2, mut rx2, sh2) = make_conn(2, 1);
+        let push = Bytes::from(encode_standard_tiangz_frame(10_050, None, b"p1"));
+        flush_outbound(
+            vec![
+                BinaryOutboundBatch {
+                    connection_ids: vec![2],
+                    frame: push.clone(),
+                },
+                BinaryOutboundBatch {
+                    connection_ids: vec![2],
+                    frame: push,
+                },
+            ],
+            &writers,
+            &stats,
+            &mut spills,
+        )
+        .unwrap();
+        assert!(spills.contains(2));
+        close_requested_connections(vec![2], &writers, &mut spills);
+        assert!(!*sh2.borrow());
+        assert_eq!(s2.lock().unwrap().pending_rpc_count(), 1);
+        let _ = rx2.try_recv().unwrap();
+        flush_outbound(Vec::new(), &writers, &stats, &mut spills).unwrap();
+        assert!(*sh2.borrow());
+        assert_eq!(s2.lock().unwrap().pending_rpc_count(), 0);
+        drop(rx2);
+
+        // 3. shutdown_all_connections 停机时清空全部剩余关联表。
+        let (s3, _rx3, sh3) = make_conn(3, 2);
+        shutdown_all_connections(&writers);
+        assert!(*sh3.borrow());
+        assert_eq!(s3.lock().unwrap().pending_rpc_count(), 0);
+        assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    }
+
+    #[test]
     fn small_outbound_sets_keep_direct_connection_order() {
         let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
         let (sender, mut receiver) = tokio_mpsc::channel(4);
@@ -2978,6 +3541,7 @@ mod tests {
                 queued_bytes: Arc::clone(&queued_bytes),
                 queued_frames: Arc::clone(&queued_frames),
                 shutdown_tx,
+                external_codec: None,
             },
         );
         let stats = ProcessQueueStats::default();
@@ -3028,6 +3592,7 @@ mod tests {
                 queued_bytes: Arc::new(AtomicUsize::new(0)),
                 queued_frames: Arc::new(AtomicUsize::new(0)),
                 shutdown_tx,
+                external_codec: None,
             },
         );
         let stats = ProcessQueueStats::default();

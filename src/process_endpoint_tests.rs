@@ -92,6 +92,7 @@ fn endpoint_with_network(
         static_map_ids: None,
         accept_dynamic_maps: None,
         http: None,
+        external_wire_codec: None,
     };
     let task = create_io_backend(network)
         .unwrap()
@@ -1563,4 +1564,886 @@ async fn invalid_kcp_session_cannot_stop_listener_or_other_sessions() {
         .unwrap()
         .unwrap();
     assert!(fixture.writers.lock().unwrap().is_empty());
+}
+
+/// 构造挂载指定 `ExternalWireCodecConfig`、可共享 `writers` 与 `stats` 的真实端点夹具。
+/// Starts a real endpoint fixture bound to the given `ExternalWireCodecConfig`, sharing `writers` and `stats`.
+#[allow(clippy::too_many_arguments)]
+fn endpoint_with_codec(
+    name: &str,
+    audience: EndpointAudience,
+    protocol: EndpointProtocol,
+    codec: Option<crate::config::ExternalWireCodecConfig>,
+    writers: ConnectionWriters,
+    next_connection_id: Arc<AtomicU64>,
+    stats: Arc<ProcessQueueStats>,
+    write_timeout: Duration,
+) -> EndpointFixture {
+    let address = if protocol == EndpointProtocol::Kcp {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    } else {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let admission = stats.admission.clone();
+    let (control_sender, control) = mpsc::sync_channel(32);
+    let (data_sender, data) = mpsc::sync_channel(32);
+    let (wake_sender, wake) = mpsc::sync_channel(1);
+    let scene = SceneConfig {
+        name: name.into(),
+        scene_type: "Gate".into(),
+        inner_ip: "127.0.0.1".into(),
+        bind_ip: None,
+        outer_ip: None,
+        outer_port: None,
+        port: address.port(),
+        protocol,
+        audience,
+        static_map_ids: None,
+        accept_dynamic_maps: None,
+        http: None,
+        external_wire_codec: codec,
+    };
+    let task = create_io_backend(&ProcessNetworkConfig::default())
+        .unwrap()
+        .start_endpoint(EndpointContext {
+            shutdown_timeout: Duration::from_millis(500),
+            write_timeout,
+            scene_index: 0,
+            scene,
+            event_tx: ProcessEventSender {
+                control_sender,
+                data_sender,
+                wake_sender,
+                stats: stats.clone(),
+            },
+            writers: writers.clone(),
+            next_connection_id: Arc::clone(&next_connection_id),
+            stats,
+        })
+        .unwrap();
+    EndpointFixture {
+        task,
+        address,
+        writers,
+        admission,
+        next_connection_id,
+        _control: control,
+        _data: data,
+        _wake: wake,
+    }
+}
+
+async fn recv_data_frame(fixture: &EndpointFixture) -> (u64, bool, Bytes) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ProcessEvent::Frame {
+                connection_id,
+                internal,
+                frame,
+                ..
+            }) = fixture._data.try_recv()
+            {
+                return (connection_id, internal, frame);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ProcessEvent::Frame")
+}
+
+async fn recv_control_frame(fixture: &EndpointFixture) -> (u64, bool, Bytes) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ProcessEvent::Frame {
+                connection_id,
+                internal,
+                frame,
+                ..
+            }) = fixture._control.try_recv()
+            {
+                return (connection_id, internal, frame);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for control ProcessEvent::Frame")
+}
+
+async fn read_length_prefixed_frame(stream: &mut TcpStream) -> Vec<u8> {
+    let len = timeout(Duration::from_secs(2), stream.read_u32())
+        .await
+        .expect("timed out reading frame length")
+        .unwrap() as usize;
+    let mut frame = vec![0_u8; len];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut frame))
+        .await
+        .expect("timed out reading frame body")
+        .unwrap();
+    frame
+}
+
+async fn write_length_prefixed_frame(stream: &mut TcpStream, frame: &[u8]) {
+    let mut packet = Vec::with_capacity(4 + frame.len());
+    packet.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    packet.extend_from_slice(frame);
+    stream.write_all(&packet).await.unwrap();
+}
+
+async fn read_custom_tcp_frame_v1(stream: &mut TcpStream) -> Vec<u8> {
+    let mut header = [0_u8; tiangz_transport::external_wire_codec::CUSTOM_TCP_FRAME_HEADER_LEN];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut header))
+        .await
+        .expect("timed out reading custom TCP header")
+        .unwrap();
+    assert_eq!(
+        &header[..4],
+        tiangz_transport::external_wire_codec::CUSTOM_TCP_FRAME_MAGIC
+    );
+    let body_len = u32::from_le_bytes(header[6..10].try_into().unwrap()) as usize;
+    let mut full = Vec::with_capacity(header.len() + body_len);
+    full.extend_from_slice(&header);
+    full.resize(header.len() + body_len, 0);
+    timeout(
+        Duration::from_secs(2),
+        stream.read_exact(&mut full[header.len()..]),
+    )
+    .await
+    .expect("timed out reading custom TCP body")
+    .unwrap();
+    full
+}
+
+#[tokio::test]
+async fn custom_tcp_incremental_framer_handles_byte_fragments_sticky_rpc_push_error_and_faults() {
+    use tiangz_transport::external_wire_codec::{
+        CUSTOM_TCP_FRAME_V1_CODEC_ID, ExternalWireCodecConfig, decode_custom_tcp_frame_v1_client,
+        decode_standard_tiangz_frame, encode_custom_tcp_frame_v1_client,
+        encode_standard_tiangz_frame,
+    };
+
+    let stats = Arc::new(ProcessQueueStats::new(32));
+    let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let codec_cfg = ExternalWireCodecConfig {
+        codec_id: CUSTOM_TCP_FRAME_V1_CODEC_ID.into(),
+        version: 1,
+        max_wire_frame_bytes: Some(256),
+        max_decoded_bytes: Some(256),
+        max_expansion_ratio: Some(4),
+        max_pending_rpcs: Some(8),
+        pending_rpc_timeout_ms: Some(2_000),
+        max_partial_frame_bytes: Some(256),
+        partial_frame_timeout_ms: Some(80),
+        max_parse_steps: Some(64),
+        allowed_msgcodes: None,
+    };
+    let fixture = endpoint_with_codec(
+        "gate-custom-tcp",
+        EndpointAudience::Outer,
+        EndpointProtocol::Tcp,
+        Some(codec_cfg),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+    let mut spills = OutboundSpills::new(Duration::from_millis(500));
+
+    // 1. 兼容客户端逐字节发送第一条 RPC，再单包粘连发送第二条 RPC 与一条单向消息。
+    let mut client = TcpStream::connect(fixture.address).await.unwrap();
+    client.set_nodelay(true).unwrap();
+
+    let rpc1_wire =
+        encode_custom_tcp_frame_v1_client(10_001, Some(0x1000_0000_0001), b"\x0a\x04ping", false);
+    let rpc2_wire =
+        encode_custom_tcp_frame_v1_client(10_003, Some(0x1000_0000_0002), b"\x0a\x03err", false);
+    let oneway_wire = encode_custom_tcp_frame_v1_client(10_010, None, b"oneway-body", false);
+
+    for &byte in &rpc1_wire {
+        client.write_all(&[byte]).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    let mut sticky = Vec::new();
+    sticky.extend_from_slice(&rpc2_wire);
+    sticky.extend_from_slice(&oneway_wire);
+    client.write_all(&sticky).await.unwrap();
+
+    let (conn_id, internal1, std1) = recv_data_frame(&fixture).await;
+    let (conn_id2, internal2, std2) = recv_data_frame(&fixture).await;
+    let (conn_id3, internal3, std3) = recv_data_frame(&fixture).await;
+    assert_eq!((conn_id, conn_id2, conn_id3), (1, 1, 1));
+    assert!(!internal1 && !internal2 && !internal3);
+
+    let (code1, Some(int_rpc1), body1) = decode_standard_tiangz_frame(&std1).unwrap() else {
+        panic!("expected mapped internal rpcId for rpc1");
+    };
+    let (code2, Some(int_rpc2), body2) = decode_standard_tiangz_frame(&std2).unwrap() else {
+        panic!("expected mapped internal rpcId for rpc2");
+    };
+    let (code3, rpc3, body3) = decode_standard_tiangz_frame(&std3).unwrap();
+    assert_eq!(
+        (code1, body1.as_slice()),
+        (10_001, b"\x0a\x04ping".as_slice())
+    );
+    assert_eq!(
+        (code2, body2.as_slice()),
+        (10_003, b"\x0a\x03err".as_slice())
+    );
+    assert_eq!(
+        (code3, rpc3, body3.as_slice()),
+        (10_010, None, b"oneway-body".as_slice())
+    );
+    drop((std1, std2, std3));
+
+    // 2. 通过生产 flush_outbound 回送：正常 RPC 回复、错误响应（含错误码字段 + 原 internal rpcId）以及主动推送。
+    let reply1_std = encode_standard_tiangz_frame(10_002, Some(int_rpc1), b"\x0a\x04pong");
+    let err_reply2_std =
+        encode_standard_tiangz_frame(10_004, Some(int_rpc2), b"\x08\x05\x12\x06denied");
+    let push_std = encode_standard_tiangz_frame(10_020, None, b"server-push");
+    flush_outbound(
+        vec![
+            BinaryOutboundBatch {
+                connection_ids: vec![conn_id],
+                frame: Bytes::from(reply1_std),
+            },
+            BinaryOutboundBatch {
+                connection_ids: vec![conn_id],
+                frame: Bytes::from(err_reply2_std),
+            },
+            BinaryOutboundBatch {
+                connection_ids: vec![conn_id],
+                frame: Bytes::from(push_std),
+            },
+        ],
+        &writers,
+        &stats,
+        &mut spills,
+    )
+    .unwrap();
+
+    let got_reply1 = read_custom_tcp_frame_v1(&mut client).await;
+    let got_err2 = read_custom_tcp_frame_v1(&mut client).await;
+    let got_push = read_custom_tcp_frame_v1(&mut client).await;
+    assert_eq!(
+        decode_custom_tcp_frame_v1_client(&got_reply1).unwrap(),
+        (10_002, Some(0x1000_0000_0001), b"\x0a\x04pong".to_vec())
+    );
+    assert_eq!(
+        decode_custom_tcp_frame_v1_client(&got_err2).unwrap(),
+        (
+            10_004,
+            Some(0x1000_0000_0002),
+            b"\x08\x05\x12\x06denied".to_vec()
+        )
+    );
+    assert_eq!(
+        decode_custom_tcp_frame_v1_client(&got_push).unwrap(),
+        (10_020, None, b"server-push".to_vec())
+    );
+    drop(client);
+
+    // 3. 错误前导（如 Inner 魔数 ETSI）与慢速部分帧超时都必须断开并精确归还预算。
+    let mut inner_intruder = TcpStream::connect(fixture.address).await.unwrap();
+    inner_intruder.write_all(b"ETSI\x00\x04test").await.unwrap();
+    let closed = timeout(Duration::from_secs(1), inner_intruder.read(&mut [0_u8; 8]))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0)) || closed.is_err());
+
+    let mut slow_partial = TcpStream::connect(fixture.address).await.unwrap();
+    let incomplete = encode_custom_tcp_frame_v1_client(10_001, None, b"never-finished", false);
+    slow_partial.write_all(&incomplete[..8]).await.unwrap();
+    let timed_out = timeout(Duration::from_secs(1), slow_partial.read(&mut [0_u8; 8]))
+        .await
+        .unwrap();
+    assert!(matches!(timed_out, Ok(0)) || timed_out.is_err());
+
+    // 4. 解码扩张炸弹必须断开并归零预算。
+    let mut bomb_client = TcpStream::connect(fixture.address).await.unwrap();
+    let bomb = encode_custom_tcp_frame_v1_client(10_001, None, &[0x00, 200, 0x00], true);
+    bomb_client.write_all(&bomb).await.unwrap();
+    let bomb_closed = timeout(Duration::from_secs(1), bomb_client.read(&mut [0_u8; 8]))
+        .await
+        .unwrap();
+    assert!(matches!(bomb_closed, Ok(0)) || bomb_closed.is_err());
+
+    fixture.task.request_stop();
+    timeout(Duration::from_secs(2), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(writers.lock().unwrap().is_empty());
+    assert_eq!(stats.ingress_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.admission.snapshot().connections, 0);
+    assert_eq!(stats.admission.snapshot().handshakes, 0);
+}
+
+#[tokio::test]
+async fn websocket_and_mixed_auto_external_codec_preserve_inner_isolation_and_full_roundtrip() {
+    use futures_util::{SinkExt, StreamExt};
+    use tiangz_transport::external_wire_codec::{
+        EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalWireCodecConfig, decode_external_envelope_v1_client,
+        decode_standard_tiangz_frame, encode_external_envelope_v1_client,
+        encode_standard_tiangz_frame,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    let stats = Arc::new(ProcessQueueStats::new(32));
+    let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let codec_cfg = ExternalWireCodecConfig {
+        codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+        version: 1,
+        max_wire_frame_bytes: Some(512),
+        max_decoded_bytes: Some(512),
+        max_expansion_ratio: Some(4),
+        max_pending_rpcs: Some(8),
+        pending_rpc_timeout_ms: Some(2_000),
+        ..Default::default()
+    };
+    let fixture = endpoint_with_codec(
+        "gate-mixed-auto-codec",
+        EndpointAudience::Mixed,
+        EndpointProtocol::Auto,
+        Some(codec_cfg),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+    let mut spills = OutboundSpills::new(Duration::from_millis(500));
+
+    // 1. 外部 WebSocket 客户端通过 Auto 探测进入外网路径并完成请求/回复/主动推送。
+    let (mut ws_client, _) = tokio_tungstenite::connect_async(format!("ws://{}", fixture.address))
+        .await
+        .unwrap();
+    let ws_req =
+        encode_external_envelope_v1_client(10_101, Some(0x2000_0000_0042), b"\x0a\x02ws", false);
+    ws_client
+        .send(Message::Binary(Bytes::from(ws_req)))
+        .await
+        .unwrap();
+    let (ws_conn, ws_internal, ws_std) = recv_data_frame(&fixture).await;
+    assert!(!ws_internal);
+    let (ws_code, Some(ws_int_rpc), ws_body) = decode_standard_tiangz_frame(&ws_std).unwrap()
+    else {
+        panic!("expected internal rpcId for WS request");
+    };
+    assert_eq!(
+        (ws_code, ws_body.as_slice()),
+        (10_101, b"\x0a\x02ws".as_slice())
+    );
+    drop(ws_std);
+
+    flush_outbound(
+        vec![
+            BinaryOutboundBatch {
+                connection_ids: vec![ws_conn],
+                frame: Bytes::from(encode_standard_tiangz_frame(
+                    10_102,
+                    Some(ws_int_rpc),
+                    b"\x0a\x04wsok",
+                )),
+            },
+            BinaryOutboundBatch {
+                connection_ids: vec![ws_conn],
+                frame: Bytes::from(encode_standard_tiangz_frame(10_109, None, b"ws-push")),
+            },
+        ],
+        &writers,
+        &stats,
+        &mut spills,
+    )
+    .unwrap();
+    let Message::Binary(ws_reply) = timeout(Duration::from_secs(2), ws_client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected binary WS reply");
+    };
+    let Message::Binary(ws_push) = timeout(Duration::from_secs(2), ws_client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected binary WS push");
+    };
+    assert_eq!(
+        decode_external_envelope_v1_client(&ws_reply).unwrap(),
+        (10_102, Some(0x2000_0000_0042), b"\x0a\x04wsok".to_vec())
+    );
+    assert_eq!(
+        decode_external_envelope_v1_client(&ws_push).unwrap(),
+        (10_109, None, b"ws-push".to_vec())
+    );
+
+    // 2. 同一 Mixed/Auto 端点上的 Inner TCP 连接始终走既有内部协议，绝不进入 ExternalWireCodec。
+    let mut inner_client = TcpStream::connect(fixture.address).await.unwrap();
+    inner_client.set_nodelay(true).unwrap();
+    let inner_token_value = crate::transport::inner_token();
+    let token = inner_token_value.as_bytes();
+    let mut hello = Vec::new();
+    hello.extend_from_slice(&crate::transport::INNER_HANDSHAKE_MAGIC.to_be_bytes());
+    hello.extend_from_slice(&(token.len() as u16).to_be_bytes());
+    hello.extend_from_slice(token);
+    inner_client.write_all(&hello).await.unwrap();
+    let inner_req = encode_standard_tiangz_frame(20_001, Some(99), b"\x0a\x05inner");
+    write_length_prefixed_frame(&mut inner_client, &inner_req).await;
+
+    let (inner_conn, is_inner, got_inner_std) = recv_control_frame(&fixture).await;
+    assert!(is_inner);
+    assert_eq!(got_inner_std.as_ref(), inner_req.as_slice());
+    drop(got_inner_std);
+
+    let inner_reply = encode_standard_tiangz_frame(20_002, Some(99), b"\x0a\x02ok");
+    flush_outbound(
+        vec![BinaryOutboundBatch {
+            connection_ids: vec![inner_conn],
+            frame: Bytes::from(inner_reply.clone()),
+        }],
+        &writers,
+        &stats,
+        &mut spills,
+    )
+    .unwrap();
+    let got_inner_wire = read_length_prefixed_frame(&mut inner_client).await;
+    assert_eq!(got_inner_wire, inner_reply);
+
+    drop(ws_client);
+    drop(inner_client);
+    fixture.task.request_stop();
+    timeout(Duration::from_secs(2), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(writers.lock().unwrap().is_empty());
+    assert_eq!(stats.ingress_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+}
+
+#[tokio::test]
+async fn mixed_codec_broadcast_shares_compatible_encodings_isolates_stateful_and_zeros_budget() {
+    use futures_util::{SinkExt, StreamExt};
+    use tiangz_transport::external_wire_codec::{
+        CUSTOM_TCP_FRAME_V1_CODEC_ID, EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalWireCodecConfig,
+        SESSION_STATEFUL_V1_CODEC_ID, decode_custom_tcp_frame_v1_client,
+        decode_external_envelope_v1_client, decode_session_stateful_v1_client,
+        encode_custom_tcp_frame_v1_client, encode_external_envelope_v1_client,
+        encode_session_stateful_v1_client, encode_standard_tiangz_frame,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    let stats = Arc::new(ProcessQueueStats::new(64));
+    let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let mut spills = OutboundSpills::new(Duration::from_millis(500));
+
+    let ep_default = endpoint_with_codec(
+        "gate-bcast-default",
+        EndpointAudience::Outer,
+        EndpointProtocol::Tcp,
+        None,
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+    let ep_ws_env = endpoint_with_codec(
+        "gate-bcast-ws-env",
+        EndpointAudience::Outer,
+        EndpointProtocol::WebSocket,
+        Some(ExternalWireCodecConfig {
+            codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+            ..Default::default()
+        }),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+    let ep_custom_tcp = endpoint_with_codec(
+        "gate-bcast-custom-tcp",
+        EndpointAudience::Outer,
+        EndpointProtocol::Tcp,
+        Some(ExternalWireCodecConfig {
+            codec_id: CUSTOM_TCP_FRAME_V1_CODEC_ID.into(),
+            ..Default::default()
+        }),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+    let ep_stateful = endpoint_with_codec(
+        "gate-bcast-stateful",
+        EndpointAudience::Outer,
+        EndpointProtocol::Tcp,
+        Some(ExternalWireCodecConfig {
+            codec_id: SESSION_STATEFUL_V1_CODEC_ID.into(),
+            ..Default::default()
+        }),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+
+    // 建立 8 条真实连接（4 种 codec 各 2 条）并各发 1 条首帧完成注册。
+    let mut def1 = TcpStream::connect(ep_default.address).await.unwrap();
+    let mut def2 = TcpStream::connect(ep_default.address).await.unwrap();
+    write_length_prefixed_frame(
+        &mut def1,
+        &encode_standard_tiangz_frame(10_001, None, b"d1"),
+    )
+    .await;
+    write_length_prefixed_frame(
+        &mut def2,
+        &encode_standard_tiangz_frame(10_001, None, b"d2"),
+    )
+    .await;
+    let (id_def1, _, _) = recv_data_frame(&ep_default).await;
+    let (id_def2, _, _) = recv_data_frame(&ep_default).await;
+
+    let (mut ws1, _) = tokio_tungstenite::connect_async(format!("ws://{}", ep_ws_env.address))
+        .await
+        .unwrap();
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{}", ep_ws_env.address))
+        .await
+        .unwrap();
+    ws1.send(Message::Binary(Bytes::from(
+        encode_external_envelope_v1_client(10_001, None, b"w1", false),
+    )))
+    .await
+    .unwrap();
+    ws2.send(Message::Binary(Bytes::from(
+        encode_external_envelope_v1_client(10_001, None, b"w2", false),
+    )))
+    .await
+    .unwrap();
+    let (id_ws1, _, _) = recv_data_frame(&ep_ws_env).await;
+    let (id_ws2, _, _) = recv_data_frame(&ep_ws_env).await;
+
+    let mut ctcp1 = TcpStream::connect(ep_custom_tcp.address).await.unwrap();
+    let mut ctcp2 = TcpStream::connect(ep_custom_tcp.address).await.unwrap();
+    ctcp1
+        .write_all(&encode_custom_tcp_frame_v1_client(
+            10_001, None, b"c1", false,
+        ))
+        .await
+        .unwrap();
+    ctcp2
+        .write_all(&encode_custom_tcp_frame_v1_client(
+            10_001, None, b"c2", false,
+        ))
+        .await
+        .unwrap();
+    let (id_ctcp1, _, _) = recv_data_frame(&ep_custom_tcp).await;
+    let (id_ctcp2, _, _) = recv_data_frame(&ep_custom_tcp).await;
+
+    let mut st1 = TcpStream::connect(ep_stateful.address).await.unwrap();
+    let mut st2 = TcpStream::connect(ep_stateful.address).await.unwrap();
+    write_length_prefixed_frame(
+        &mut st1,
+        &encode_session_stateful_v1_client(11, 1, 10_001, None, b"s1"),
+    )
+    .await;
+    write_length_prefixed_frame(
+        &mut st2,
+        &encode_session_stateful_v1_client(22, 1, 10_001, None, b"s2"),
+    )
+    .await;
+    let (id_st1, _, _) = recv_data_frame(&ep_stateful).await;
+    let (id_st2, _, _) = recv_data_frame(&ep_stateful).await;
+
+    // 同一广播批次同时发送给 8 个混合 codec 连接。
+    let broadcast_std = encode_standard_tiangz_frame(10_500, None, b"mixed-codec-world-sync");
+    flush_outbound(
+        vec![BinaryOutboundBatch {
+            connection_ids: vec![
+                id_def1, id_def2, id_ws1, id_ws2, id_ctcp1, id_ctcp2, id_st1, id_st2,
+            ],
+            frame: Bytes::from(broadcast_std.clone()),
+        }],
+        &writers,
+        &stats,
+        &mut spills,
+    )
+    .unwrap();
+
+    // 核验缓存复用与不可共享编码计数：2 个可共享自定义 codec 组各 1 miss + 1 hit，2 个有状态连接独立编码 2 次。
+    assert_eq!(
+        stats
+            .external_broadcast_cache_misses
+            .load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        stats.external_broadcast_cache_hits.load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        stats
+            .external_broadcast_non_shareable_encodes
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // 全部 8 条真实客户端精确收到各自协议的字节且零串帧。
+    assert_eq!(read_length_prefixed_frame(&mut def1).await, broadcast_std);
+    assert_eq!(read_length_prefixed_frame(&mut def2).await, broadcast_std);
+
+    let Message::Binary(ws_b1) = timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected binary ws1 broadcast");
+    };
+    let Message::Binary(ws_b2) = timeout(Duration::from_secs(2), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected binary ws2 broadcast");
+    };
+    assert_eq!(ws_b1, ws_b2);
+    assert_eq!(
+        decode_external_envelope_v1_client(&ws_b1).unwrap(),
+        (10_500, None, b"mixed-codec-world-sync".to_vec())
+    );
+
+    let ct_b1 = read_custom_tcp_frame_v1(&mut ctcp1).await;
+    let ct_b2 = read_custom_tcp_frame_v1(&mut ctcp2).await;
+    assert_eq!(ct_b1, ct_b2);
+    assert_eq!(
+        decode_custom_tcp_frame_v1_client(&ct_b1).unwrap(),
+        (10_500, None, b"mixed-codec-world-sync".to_vec())
+    );
+
+    let st_b1 = read_length_prefixed_frame(&mut st1).await;
+    let st_b2 = read_length_prefixed_frame(&mut st2).await;
+    assert_ne!(
+        st_b1, st_b2,
+        "non-shareable stateful codec connections must produce distinct per-session wire bytes"
+    );
+    let dec1 = decode_session_stateful_v1_client(&st_b1).unwrap();
+    let dec2 = decode_session_stateful_v1_client(&st_b2).unwrap();
+    assert_ne!(dec1.session_tag, dec2.session_tag);
+    assert_eq!((dec1.seq, dec2.seq), (1, 1));
+    assert_eq!(
+        (dec1.msgcode, dec1.ext_rpc_id, dec1.body.as_slice()),
+        (10_500, None, b"mixed-codec-world-sync".as_slice())
+    );
+    assert_eq!(
+        (dec2.msgcode, dec2.ext_rpc_id, dec2.body.as_slice()),
+        (10_500, None, b"mixed-codec-world-sync".as_slice())
+    );
+
+    drop((def1, def2, ws1, ws2, ctcp1, ctcp2, st1, st2));
+    for ep in [ep_default, ep_ws_env, ep_custom_tcp, ep_stateful] {
+        ep.task.request_stop();
+        timeout(Duration::from_secs(2), ep.task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(writers.lock().unwrap().is_empty());
+    assert_eq!(stats.ingress_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.admission.snapshot().connections, 0);
+}
+
+#[tokio::test]
+async fn slow_custom_codec_connection_closes_and_returns_buffer_budget_to_zero() {
+    use tiangz_transport::external_wire_codec::{
+        CUSTOM_TCP_FRAME_V1_CODEC_ID, ExternalWireCodecConfig, encode_custom_tcp_frame_v1_client,
+        encode_standard_tiangz_frame,
+    };
+
+    let network = ProcessNetworkConfig {
+        max_outbound_buffered_bytes: 512 * 1024,
+        ..ProcessNetworkConfig::default()
+    };
+    let stats = Arc::new(ProcessQueueStats::with_network_limits(32, &network));
+    let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let mut spills = OutboundSpills::new(Duration::from_millis(50));
+    let fixture = endpoint_with_codec(
+        "gate-slow-custom",
+        EndpointAudience::Outer,
+        EndpointProtocol::Tcp,
+        Some(ExternalWireCodecConfig {
+            codec_id: CUSTOM_TCP_FRAME_V1_CODEC_ID.into(),
+            ..Default::default()
+        }),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(80),
+    );
+
+    // 客户端发送一条 RPC 建立关联后不再读取任何下行数据，模拟慢客户端背压退出。
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(1024).unwrap();
+    let mut slow_client = socket.connect(fixture.address).await.unwrap();
+    let req = encode_custom_tcp_frame_v1_client(10_001, Some(777), b"\x0a\x02hi", false);
+    slow_client.write_all(&req).await.unwrap();
+    let (conn_id, _, _) = recv_data_frame(&fixture).await;
+    let codec_session = writers
+        .lock()
+        .unwrap()
+        .get(&conn_id)
+        .unwrap()
+        .external_codec
+        .clone()
+        .unwrap();
+    assert_eq!(codec_session.lock().unwrap().pending_rpc_count(), 1);
+
+    let big_push = Bytes::from(encode_standard_tiangz_frame(10_200, None, &[0xAB; 60_000]));
+    timeout(Duration::from_secs(3), async {
+        while writers.lock().unwrap().contains_key(&conn_id) {
+            flush_outbound(
+                vec![BinaryOutboundBatch {
+                    connection_ids: vec![conn_id],
+                    frame: big_push.clone(),
+                }],
+                &writers,
+                &stats,
+                &mut spills,
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("slow custom codec connection must disconnect under outbound backpressure");
+
+    // 慢连接已从 writer 移除，挂起 RPC 关联已清空，进程出站与入站预算精确归零。
+    timeout(Duration::from_secs(2), async {
+        while !writers.lock().unwrap().is_empty()
+            || stats.outbound_buffers.snapshot().used_bytes > 0
+            || stats.ingress_buffers.snapshot().used_bytes > 0
+            || codec_session.lock().unwrap().pending_rpc_count() > 0
+        {
+            flush_outbound(Vec::new(), &writers, &stats, &mut spills).unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slow custom codec connection must release all budgets");
+
+    assert_eq!(codec_session.lock().unwrap().pending_rpc_count(), 0);
+    assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.ingress_buffers.snapshot().used_bytes, 0);
+    drop(slow_client);
+    fixture.task.request_stop();
+    timeout(Duration::from_secs(2), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stats.admission.snapshot().connections, 0);
+}
+
+#[cfg(feature = "kcp")]
+#[tokio::test]
+async fn kcp_outer_endpoint_supports_external_envelope_codec_rpc_push_and_session_isolation() {
+    use tiangz_transport::external_wire_codec::{
+        EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalWireCodecConfig, decode_external_envelope_v1_client,
+        decode_standard_tiangz_frame, encode_external_envelope_v1_client,
+        encode_standard_tiangz_frame,
+    };
+
+    let stats = Arc::new(ProcessQueueStats::new(32));
+    let writers: ConnectionWriters = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let mut spills = OutboundSpills::new(Duration::from_millis(500));
+    let fixture = endpoint_with_codec(
+        "gate-kcp-custom",
+        EndpointAudience::Outer,
+        EndpointProtocol::Kcp,
+        Some(ExternalWireCodecConfig {
+            codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+            ..Default::default()
+        }),
+        Arc::clone(&writers),
+        Arc::clone(&next_id),
+        Arc::clone(&stats),
+        Duration::from_millis(500),
+    );
+
+    let mut bad_client = tiangz_transport::KcpClient::connect(fixture.address)
+        .await
+        .unwrap();
+    let mut good_client = tiangz_transport::KcpClient::connect(fixture.address)
+        .await
+        .unwrap();
+
+    // 非法魔数的坏 KCP Session 被隔离断开，不得影响共享 KCP listener 或其他健康 Session。
+    assert!(
+        bad_client
+            .request(b"BAD-MAGIC", Duration::from_millis(80))
+            .await
+            .is_err()
+    );
+
+    // 合法 KCP 客户端发送 external-envelope-v1 RPC（前两字节 b"XE"=0x5845=22597 位于内部段，
+    // 同时验证 KCP 出站路径不会对已编码线字节误报 inner msgcode）。
+    let kcp_req =
+        encode_external_envelope_v1_client(10_301, Some(0x3000_0000_0007), b"\x0a\x03kcp", false);
+    let (reply_wire, ()) = tokio::join!(
+        good_client.request(&kcp_req, Duration::from_secs(2)),
+        async {
+            let (conn_id, is_internal, std_frame) = recv_data_frame(&fixture).await;
+            assert!(!is_internal);
+            let (code, Some(int_rpc), body) = decode_standard_tiangz_frame(&std_frame).unwrap()
+            else {
+                panic!("expected KCP mapped internal rpcId");
+            };
+            assert_eq!((code, body.as_slice()), (10_301, b"\x0a\x03kcp".as_slice()));
+            flush_outbound(
+                vec![BinaryOutboundBatch {
+                    connection_ids: vec![conn_id],
+                    frame: Bytes::from(encode_standard_tiangz_frame(
+                        10_302,
+                        Some(int_rpc),
+                        b"\x0a\x05kcpok",
+                    )),
+                }],
+                &writers,
+                &stats,
+                &mut spills,
+            )
+            .unwrap();
+        }
+    );
+    let reply_wire = reply_wire.unwrap();
+    assert_eq!(
+        decode_external_envelope_v1_client(&reply_wire).unwrap(),
+        (10_302, Some(0x3000_0000_0007), b"\x0a\x05kcpok".to_vec())
+    );
+
+    good_client.close().await.unwrap();
+    fixture.task.request_stop();
+    timeout(Duration::from_secs(2), fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(writers.lock().unwrap().is_empty());
+    assert_eq!(stats.ingress_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.outbound_buffers.snapshot().used_bytes, 0);
+    assert_eq!(stats.kcp_buffers.snapshot().used_bytes, 0);
 }

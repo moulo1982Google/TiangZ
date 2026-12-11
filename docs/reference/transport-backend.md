@@ -207,3 +207,12 @@ npm run perf:map-capacity -- \
 - `transport_write_ops`、`transport_write_frames`、`transport_write_bytes`。
 
 `frames/op` 越高，说明一次 Backend 读写批次摊销的逻辑帧越多。这里的 `op` 是框架观察到的异步读写批次，底层 `read_exact`、`write_all` 仍可能对应多次系统调用；最终是否采用 io_uring，仍以全链路 CPU、P95/P99、吞吐、错误率和背压为准。
+
+## 端点级外部线协议编解码器（`externalWireCodec`）
+
+外部 Scene listener 支持可选冷配置 `externalWireCodec`（缺省为 `tiangz-v1` v1 既有零拷贝字节路径，保持全部现有配置与四端 SDK 100% 兼容）：
+
+- **配置约束**：只允许登记的受信任 Rust 实现（`tiangz-v1`、`external-envelope-v1`、`custom-tcp-frame-v1`、`session-stateful-v1`）；禁止在 `audience=inner` 上配置非默认编解码器；所选 `protocol` 必须在 codec 声明的支持集合内；需要自定义增量 TCP 分帧（`custom-tcp-frame-v1`）时必须显式配置 `audience=outer` 且 `protocol=tcp`；`maxWireFrameBytes`、`maxDecodedBytes`、`maxExpansionRatio`、`maxPendingRpcs`、`pendingRpcTimeoutMs`、`maxPartialFrameBytes`、`partialFrameTimeoutMs`、`maxParseSteps` 均为有界正整数且拒绝非法/零值。
+- **边界与安全**：`Inner` 连接始终走既有内部协议，`mixed/auto` 仅在无歧义完成外部身份分类后进入外部编解码器；编解码器只可产出非内部段（`20000..30000` 以外）且允许的外部 `msgcode`，身份、Session 与访问权限始终由宿主赋值。
+- **自定义 TCP 分帧与资源预算**：增量分帧器返回 `NeedMore / Frame { consumed, payload } / Reject`，宿主强制校验 `consumed > 0`、累计部分帧字节上限与不随滴灌重置的原始部分帧截止时间；输入/标准帧/编码输出的同时驻留与部分帧缓冲均纳入既有 `BufferBudget`，写出复用既有 `ConnectionWriter`、背压与写期限。
+- **RPC 关联与广播复用**：支持独立外部 RPC ID 的编解码器使用带 `session_generation`、容量上限与条目期限的关联表，在正常回复、超时、编码失败、断开与重连时归还条目；RPC 回复、主动推送、广播、重连快照与错误响应均经过所选编解码器；仅当 `(codecId, version)`、能力指纹与影响编码的会话状态完全一致且声明 `shareable_broadcast_encoding == true` 时，广播才在同批内复用编码输出。

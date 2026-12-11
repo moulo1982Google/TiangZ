@@ -5,8 +5,8 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::admission::{ConnectionPermit, allocate_connection_id};
@@ -15,6 +15,7 @@ use super::lifecycle::{
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use tiangz_transport::external_wire_codec::{ExternalWireCodecSession, ResolvedExternalWireCodec};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
@@ -46,6 +47,7 @@ struct KcpServerSession {
     shutdown_tx: watch::Sender<bool>,
     _registration: ConnectionRegistration,
     forwarder: Option<OwnedTask<Result<()>>>,
+    external_codec: Option<Arc<Mutex<ExternalWireCodecSession>>>,
 }
 
 enum OutboundEvent {
@@ -64,6 +66,7 @@ pub(crate) fn start_kcp_endpoint(context: EndpointContext) -> Result<EndpointTas
     if context.scene.audience != crate::config::EndpointAudience::Outer {
         bail!("KCP endpoints only support outer audience");
     }
+    let resolved_codec = context.scene.resolved_external_wire_codec()?;
     let bind_addr = format!("{}:{}", context.scene.bind_ip(), context.scene.port);
     let socket = std::net::UdpSocket::bind(&bind_addr).with_context(|| {
         format!(
@@ -74,12 +77,22 @@ pub(crate) fn start_kcp_endpoint(context: EndpointContext) -> Result<EndpointTas
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket)?;
     tracing::info!(target: "tiangz::transport",
-        "scene {} ({}) listening on {} protocol=Kcp audience={:?} io_backend=epoll",
-        context.scene.name, context.scene.scene_type, bind_addr, context.scene.audience
+        "scene {} ({}) listening on {} protocol=Kcp audience={:?} io_backend=epoll codec={} v{}",
+        context.scene.name,
+        context.scene.scene_type,
+        bind_addr,
+        context.scene.audience,
+        resolved_codec.descriptor.codec_id,
+        resolved_codec.descriptor.version
     );
     let (shutdown, shutdown_rx) = watch::channel(false);
     let scene_name = context.scene.name.clone();
-    let task = tokio::spawn(run_kcp_endpoint(socket, context, shutdown_rx));
+    let task = tokio::spawn(run_kcp_endpoint(
+        socket,
+        context,
+        resolved_codec,
+        shutdown_rx,
+    ));
     Ok(EndpointTask::new(scene_name, shutdown, task))
 }
 
@@ -87,6 +100,7 @@ pub(crate) fn start_kcp_endpoint(context: EndpointContext) -> Result<EndpointTas
 async fn run_kcp_endpoint(
     socket: UdpSocket,
     context: EndpointContext,
+    resolved_codec: ResolvedExternalWireCodec,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut datagram = vec![0_u8; 2048];
@@ -125,6 +139,7 @@ async fn run_kcp_endpoint(
                 handle_datagram(
                     &socket,
                     &context,
+                    &resolved_codec,
                     &cookie_state,
                     started_at,
                     peer,
@@ -143,9 +158,22 @@ async fn run_kcp_endpoint(
                             continue;
                         }
                         if let Some(session) = sessions.get_mut(&local_conn) {
-                            if let Err(error) = validate_frame_access(ConnectionKind::External, &frame)
-                                .and_then(|_| session.kcp.send(&frame))
-                            {
+                            // 启用外部非默认编解码器时，标准外部逻辑帧访问校验已在出站编码前完成，此处仅核验线长上界。
+                            // With a custom external codec, outer msgcode validation ran before encode; enforce wire size here.
+                            let checked = if session.external_codec.is_some() {
+                                if frame.is_empty() || frame.len() > resolved_codec.max_wire_frame_bytes {
+                                    Err(anyhow::anyhow!(
+                                        "encoded KCP frame length {} exceeds maxWireFrameBytes {}",
+                                        frame.len(),
+                                        resolved_codec.max_wire_frame_bytes
+                                    ))
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                validate_frame_access(ConnectionKind::External, &frame)
+                            };
+                            if let Err(error) = checked.and_then(|_| session.kcp.send(&frame)) {
                                 tracing::warn!(target: "tiangz::transport", connection_id = session.connection_id, error = ?error, "KCP outbound frame rejected");
                                 remove_session(&socket, local_conn, &context, &mut sessions, &mut session_by_peer, true).await?;
                             } else {
@@ -215,6 +243,7 @@ async fn run_kcp_endpoint(
 async fn handle_datagram(
     socket: &UdpSocket,
     context: &EndpointContext,
+    resolved_codec: &ResolvedExternalWireCodec,
     cookie_state: &RandomState,
     started_at: Instant,
     peer: SocketAddr,
@@ -288,6 +317,8 @@ async fn handle_datagram(
             let queued_bytes = Arc::new(AtomicUsize::new(0));
             let queued_frames = Arc::new(AtomicUsize::new(0));
             let (shutdown_tx, _) = watch::channel(false);
+            let external_codec = (!resolved_codec.is_zero_copy_passthrough())
+                .then(|| Arc::new(Mutex::new(resolved_codec.create_session(connection_id))));
             let registration = ConnectionRegistration::new(
                 context.writers.clone(),
                 connection_id,
@@ -297,6 +328,7 @@ async fn handle_datagram(
                     queued_bytes: Arc::clone(&queued_bytes),
                     queued_frames: Arc::clone(&queued_frames),
                     shutdown_tx: shutdown_tx.clone(),
+                    external_codec: external_codec.clone(),
                 },
             );
             let forwarder = spawn_outbound_forwarder(
@@ -320,6 +352,7 @@ async fn handle_datagram(
                     shutdown_tx,
                     _registration: registration,
                     forwarder: Some(forwarder),
+                    external_codec,
                 },
             );
             session_by_peer.insert((peer, client_conn), local_conn);
@@ -341,10 +374,19 @@ async fn handle_datagram(
                 session.kcp.update(elapsed_ms(started_at))?;
                 session.last_activity = Instant::now();
                 while let Some(frame) = session.kcp.receive()? {
-                    if !(2..=MAX_FRAME_LEN).contains(&frame.len()) {
-                        bail!("invalid KCP frame length: {}", frame.len());
-                    }
-                    validate_frame_access(ConnectionKind::External, &frame)?;
+                    let standard_frame: Bytes = if let Some(codec_session) = &session.external_codec
+                    {
+                        let mut guard = codec_session
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        guard.decode_inbound(&frame, &context.stats.ingress_buffers)?
+                    } else {
+                        if !(2..=MAX_FRAME_LEN).contains(&frame.len()) {
+                            bail!("invalid KCP frame length: {}", frame.len());
+                        }
+                        frame.into()
+                    };
+                    validate_frame_access(ConnectionKind::External, &standard_frame)?;
                     context
                         .event_tx
                         .send(
@@ -354,7 +396,7 @@ async fn handle_datagram(
                                 internal: false,
                                 scene_index: context.scene_index,
                                 connection_id: session.connection_id,
-                                frame: frame.into(),
+                                frame: standard_frame,
                             },
                             None,
                         )
@@ -483,6 +525,12 @@ async fn remove_session(
     let Some(session) = sessions.remove(&local_conn) else {
         return Ok(());
     };
+    if let Some(codec_session) = &session.external_codec {
+        codec_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .on_disconnect();
+    }
     session_by_peer.remove(&(session.peer, session.remote_conn));
     context
         .writers

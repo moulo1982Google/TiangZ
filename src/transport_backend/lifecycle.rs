@@ -204,13 +204,22 @@ impl ConnectionRegistration {
 }
 
 impl Drop for ConnectionRegistration {
-    /// 正常路径已清理时移除为空；取消路径负责收回登记并停止 writer。 / Removal is idempotent after normal cleanup; cancellation also stops the writer.
+    /// 正常路径已清理时移除为空；取消路径负责收回登记、清理外部编解码在途关联并停止 writer。
+    /// Removal is idempotent after normal cleanup; cancellation also clears pending external codec correlations and stops the writer.
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        self.writers
+        if let Some(writer) = self
+            .writers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.connection_id);
+            .remove(&self.connection_id)
+            && let Some(codec_session) = &writer.external_codec
+        {
+            codec_session
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .on_disconnect();
+        }
     }
 }
 
@@ -291,6 +300,7 @@ mod tests {
             queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             queued_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             shutdown_tx,
+            external_codec: None,
         };
         let registration = ConnectionRegistration::new(Arc::clone(&writers), 42, writer.clone());
 
@@ -328,5 +338,54 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn connection_registration_drop_clears_pending_external_rpc_correlations() {
+        use tiangz_transport::buffer_budget::BufferBudget;
+        use tiangz_transport::external_wire_codec::{
+            EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalEndpointAudience, ExternalTransportKind,
+            ExternalWireCodecConfig, encode_external_envelope_v1_client,
+            resolve_external_wire_codec,
+        };
+
+        let resolved = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Tcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .unwrap();
+        let session = Arc::new(std::sync::Mutex::new(resolved.create_session(99)));
+        let ingress = BufferBudget::new(4096);
+        let req = encode_external_envelope_v1_client(10_001, Some(0xABCD), b"\x0a\x02hi", false);
+        session
+            .lock()
+            .unwrap()
+            .decode_inbound(&req, &ingress)
+            .unwrap();
+        assert_eq!(session.lock().unwrap().pending_rpc_count(), 1);
+
+        let writers = ConnectionWriters::default();
+        let (tx, _rx) = mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let registration = ConnectionRegistration::new(
+            Arc::clone(&writers),
+            99,
+            ConnectionWriter {
+                process_buffer_budget: BufferBudget::new(1024),
+                sender: tx,
+                queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                queued_frames: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                shutdown_tx,
+                external_codec: Some(Arc::clone(&session)),
+            },
+        );
+        drop(registration);
+        assert!(*shutdown_rx.borrow());
+        assert_eq!(session.lock().unwrap().pending_rpc_count(), 0);
+        assert!(writers.lock().unwrap().is_empty());
     }
 }

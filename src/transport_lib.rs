@@ -1,4 +1,5 @@
 pub mod buffer_budget;
+pub mod external_wire_codec;
 pub mod navigation;
 pub mod v8_thread_token;
 

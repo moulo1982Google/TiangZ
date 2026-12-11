@@ -3,14 +3,19 @@
 use std::io;
 use std::net::Shutdown;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 
 use super::admission::{ConnectionPermit, allocate_connection_id};
 use super::lifecycle::{
     ConnectionRegistration, OwnedTask, drain_writer, next_write_batch, stopped,
 };
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use tiangz_transport::external_wire_codec::{
+    ExternalWireCodecSession, IncrementalTcpBufferDriver, OutboundWireFraming,
+    ResolvedExternalWireCodec,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_uring::buf::{BoundedBuf, Slice};
@@ -66,6 +71,7 @@ impl IoBackend for UringIoBackend {
 
     /// 把独立 io_uring 线程的停止与 join 所有权交给 Process。 / Gives the process stop/join ownership of the dedicated io_uring thread.
     fn start_endpoint(&self, context: EndpointContext) -> Result<EndpointTask> {
+        let resolved_codec = context.scene.resolved_external_wire_codec()?;
         let bind_addr = format!("{}:{}", context.scene.bind_ip(), context.scene.port);
         let listener = std::net::TcpListener::bind(&bind_addr)
             .with_context(|| format!("scene {} failed to bind {bind_addr}", context.scene.name))?;
@@ -96,6 +102,7 @@ impl IoBackend for UringIoBackend {
                         TcpListener::from_std(listener),
                         listener_shutdown,
                         context,
+                        resolved_codec,
                         read_buffer_bytes,
                         shutdown_rx,
                     )
@@ -118,10 +125,12 @@ async fn run_scene_listener(
     listener: TcpListener,
     listener_shutdown: ListenerShutdown,
     context: EndpointContext,
+    resolved_codec: ResolvedExternalWireCodec,
     read_buffer_bytes: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let context = Arc::new(context);
+    let resolved_codec = Arc::new(resolved_codec);
     let mut connections = JoinSet::new();
     // 收割连接不能丢弃仍在内核等待的 accept，否则下一连接会落入无人消费的结果。
     // Reaping a connection must retain the pending accept and consume its eventual socket.
@@ -148,10 +157,12 @@ async fn run_scene_listener(
             context.scene.name, peer, connection_id
         );
         let connection_context = context.clone();
+        let connection_codec = resolved_codec.clone();
         let connection_shutdown = shutdown.clone();
         connections.spawn_local(async move {
             if let Err(error) = handle_raw_connection(
                 connection_context,
+                connection_codec,
                 connection_id,
                 stream,
                 connection_shutdown,
@@ -180,6 +191,7 @@ async fn run_scene_listener(
 /// 连接持有登记与 writer，握手和读循环可被端点停止取消。 / Owns registration/writer and allows endpoint stop to cancel handshake and reads.
 async fn handle_raw_connection(
     context: Arc<EndpointContext>,
+    resolved_codec: Arc<ResolvedExternalWireCodec>,
     connection_id: u64,
     stream: TcpStream,
     mut shutdown: watch::Receiver<bool>,
@@ -194,19 +206,37 @@ async fn handle_raw_connection(
         .context("failed to enable TCP_NODELAY")?;
     let stream = Rc::new(stream);
     let socket_shutdown = SocketShutdown(Rc::clone(&stream));
+    let uses_custom_framer = resolved_codec.descriptor.uses_custom_tcp_framer;
     let preamble = tokio::select! {
         biased;
         _ = stopped(&mut shutdown) => return Ok(()),
-        preamble = tokio::time::timeout(super::handshake::HANDSHAKE_TIMEOUT, read_raw_preamble(&stream)) => {
+        preamble = tokio::time::timeout(
+            super::handshake::HANDSHAKE_TIMEOUT,
+            async {
+                if uses_custom_framer {
+                    read_custom_tcp_preamble(&stream).await
+                } else {
+                    read_raw_preamble(&stream).await.map(|opt| opt.map(|(k, l)| (k, l, Vec::new())))
+                }
+            },
+        ) => {
             preamble.context("io-uring handshake timed out")??
         },
     };
-    let Some((connection_kind, first_frame_len)) = preamble else {
+    let Some((connection_kind, first_frame_len, initial_bytes)) = preamble else {
         return Ok(());
     };
     validate_connection_audience(context.scene.audience, connection_kind)?;
     permit.complete_handshake();
 
+    let external_codec: Option<Arc<Mutex<ExternalWireCodecSession>>> =
+        (connection_kind == ConnectionKind::External && !resolved_codec.is_zero_copy_passthrough())
+            .then(|| Arc::new(Mutex::new(resolved_codec.create_session(connection_id))));
+    let wire_framing = if connection_kind == ConnectionKind::External {
+        resolved_codec.outbound_wire_framing()
+    } else {
+        OutboundWireFraming::StandardLengthPrefixed
+    };
     let (write_tx, write_rx) =
         mpsc::channel::<ConnectionWriteBatch>(CONNECTION_OUTBOUND_FRAME_CAPACITY);
     let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -218,6 +248,7 @@ async fn handle_raw_connection(
         queued_bytes: Arc::clone(&queued_bytes),
         queued_frames: Arc::clone(&queued_frames),
         shutdown_tx: shutdown_tx.clone(),
+        external_codec: external_codec.clone(),
     };
     let _registration =
         ConnectionRegistration::new(writers.clone(), connection_id, connection_writer.clone());
@@ -225,7 +256,13 @@ async fn handle_raw_connection(
     let writer_context = context.clone();
     let mut reader_shutdown = shutdown_rx.clone();
     let writer_task = OwnedTask::new(tokio_uring::spawn(drain_writer(
-        run_writer(socket_shutdown, write_rx, shutdown_rx, writer_context),
+        run_writer(
+            socket_shutdown,
+            write_rx,
+            shutdown_rx,
+            writer_context,
+            wire_framing,
+        ),
         shutdown_tx.clone(),
         context.shutdown_timeout,
     )));
@@ -235,15 +272,24 @@ async fn handle_raw_connection(
         _ = stopped(&mut shutdown) => Ok(()),
         _ = stopped(&mut reader_shutdown) => Ok(()),
         result = run_reader(
-        &context,
-        connection_id,
-        connection_kind,
-        first_frame_len,
-        Rc::clone(&stream),
-        connection_writer,
-        read_buffer_bytes,
+            &context,
+            &resolved_codec,
+            external_codec.as_ref(),
+            connection_id,
+            connection_kind,
+            first_frame_len,
+            initial_bytes,
+            Rc::clone(&stream),
+            connection_writer,
+            read_buffer_bytes,
         ) => result,
     };
+    if let Some(codec_session) = &external_codec {
+        codec_session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .on_disconnect();
+    }
 
     // 先释放连接持有的读引用，断线通知堵塞不能阻止超时 writer 关闭 Socket。
     // Release the read reference so a blocked disconnect notification cannot retain a timed-out socket.
@@ -275,19 +321,113 @@ async fn handle_raw_connection(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_reader(
     context: &EndpointContext,
+    resolved_codec: &ResolvedExternalWireCodec,
+    external_codec: Option<&Arc<Mutex<ExternalWireCodecSession>>>,
     connection_id: u64,
     connection_kind: ConnectionKind,
     first_frame_len: Option<usize>,
+    initial_bytes: Vec<u8>,
     stream: Rc<TcpStream>,
     connection_writer: ConnectionWriter,
     read_buffer_bytes: usize,
 ) -> Result<()> {
     let scene_index = context.scene_index;
     let event_tx = &context.event_tx;
+    if connection_kind == ConnectionKind::External
+        && resolved_codec.descriptor.uses_custom_tcp_framer
+    {
+        let framer = resolved_codec.create_tcp_framer()?;
+        let mut driver = IncrementalTcpBufferDriver::new(
+            framer,
+            &initial_bytes,
+            context.stats.ingress_buffers.clone(),
+            resolved_codec.max_partial_frame_bytes,
+            resolved_codec.partial_frame_timeout,
+        )?;
+        let codec_session =
+            external_codec.expect("custom TCP framer always creates an ExternalWireCodecSession");
+        let mut read_buffer = vec![0_u8; read_buffer_bytes];
+        loop {
+            let mut frame_count = 0_usize;
+            while let Some(wire_frame) = driver.try_next_frame()? {
+                let standard_frame = {
+                    let mut guard = codec_session
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    guard.decode_inbound(&wire_frame, &context.stats.ingress_buffers)?
+                };
+                validate_frame_access(ConnectionKind::External, &standard_frame)?;
+                frame_count += 1;
+                event_tx
+                    .send(
+                        ProcessEvent::Frame {
+                            backing_reservation: None,
+                            control_reservation: None,
+                            internal: false,
+                            scene_index,
+                            connection_id,
+                            frame: standard_frame,
+                        },
+                        None,
+                    )
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+            }
+            let cap = driver.remaining_capacity().min(read_buffer.len());
+            if cap == 0 {
+                bail!(
+                    "partial custom TCP frame exceeded maxPartialFrameBytes ({})",
+                    resolved_codec.max_partial_frame_bytes
+                );
+            }
+            let slice = read_buffer.slice(..cap);
+            let read_res = if let Some(deadline) = driver.partial_deadline() {
+                if tokio::time::Instant::now() >= deadline {
+                    bail!(
+                        "incomplete custom TCP frame timed out after {:?}",
+                        resolved_codec.partial_frame_timeout
+                    );
+                }
+                match tokio::time::timeout_at(deadline, stream.read(slice)).await {
+                    Ok((res, returned)) => {
+                        read_buffer = returned.into_inner();
+                        res?
+                    }
+                    Err(_) => {
+                        bail!(
+                            "incomplete custom TCP frame timed out after {:?}",
+                            resolved_codec.partial_frame_timeout
+                        );
+                    }
+                }
+            } else {
+                let (res, returned) = stream.read(slice).await;
+                read_buffer = returned.into_inner();
+                res?
+            };
+            if frame_count > 0 || read_res > 0 {
+                context
+                    .stats
+                    .transport_read_completed(frame_count, read_res);
+            }
+            if read_res == 0 {
+                driver.finish_eof()?;
+                return Ok(());
+            }
+            driver.push(&read_buffer[..read_res])?;
+        }
+    }
     let mut read_buffer = vec![0_u8; read_buffer_bytes];
-    let mut decoder = RawFrameDecoder::new(read_buffer_bytes * 2, first_frame_len)?;
+    let max_frame_len = if connection_kind == ConnectionKind::External {
+        resolved_codec.max_wire_frame_bytes
+    } else {
+        crate::transport_backend::MAX_FRAME_LEN
+    };
+    let mut decoder =
+        RawFrameDecoder::with_max_frame_len(read_buffer_bytes * 2, first_frame_len, max_frame_len)?;
     loop {
         let (result, returned_buffer) = stream.read(read_buffer).await;
         read_buffer = returned_buffer;
@@ -297,7 +437,15 @@ async fn run_reader(
         }
         decoder.push(&read_buffer[..read]);
         let mut frame_count = 0;
-        while let Some(frame) = decoder.next_frame()? {
+        while let Some(wire) = decoder.next_frame()? {
+            let frame: Bytes = if let Some(codec_session) = external_codec {
+                let mut guard = codec_session
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                guard.decode_inbound(&wire, &context.stats.ingress_buffers)?
+            } else {
+                wire
+            };
             validate_frame_access(connection_kind, &frame)?;
             frame_count += 1;
             let rpc_id = (connection_kind == ConnectionKind::Internal)
@@ -347,17 +495,23 @@ async fn run_writer(
     mut write_rx: mpsc::Receiver<ConnectionWriteBatch>,
     mut shutdown_rx: watch::Receiver<bool>,
     context: Arc<EndpointContext>,
+    wire_framing: OutboundWireFraming,
 ) -> Result<()> {
     let stream = &socket_shutdown.0;
     let mut packet = Vec::<u8>::with_capacity(WRITE_BATCH_BYTE_CAPACITY);
     while let Some(batch) = next_write_batch(&mut write_rx, &mut shutdown_rx).await {
         let frame_count = batch.frames.len();
-        let packet_bytes = batch.frame_bytes + frame_count * 4;
+        let packet_bytes = match wire_framing {
+            OutboundWireFraming::StandardLengthPrefixed => batch.frame_bytes + frame_count * 4,
+            OutboundWireFraming::RawCustomTcpWire => batch.frame_bytes,
+        };
 
         packet.clear();
         packet.reserve(packet_bytes);
         for frame in &batch.frames {
-            packet.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            if wire_framing == OutboundWireFraming::StandardLengthPrefixed {
+                packet.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            }
             packet.extend_from_slice(frame);
         }
         packet = batch
@@ -374,6 +528,17 @@ async fn run_writer(
     // 正常路径排空后才归还关闭守卫；错误/取消也由同一所有者关闭 Socket。
     // Normal exit drains first; the same owner also closes the socket on errors/cancellation.
     Ok(())
+}
+
+async fn read_custom_tcp_preamble(
+    stream: &TcpStream,
+) -> Result<Option<(ConnectionKind, Option<usize>, Vec<u8>)>> {
+    let (result, buf) = stream.read(vec![0_u8; 16]).await;
+    let read = result?;
+    if read == 0 {
+        return Ok(None);
+    }
+    Ok(Some((ConnectionKind::External, None, buf[..read].to_vec())))
 }
 
 async fn read_raw_preamble(stream: &TcpStream) -> Result<Option<(ConnectionKind, Option<usize>)>> {

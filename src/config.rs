@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+pub use tiangz_transport::external_wire_codec::ExternalWireCodecConfig;
+use tiangz_transport::external_wire_codec::{
+    ExternalEndpointAudience, ExternalTransportKind, ResolvedExternalWireCodec,
+    resolve_external_wire_codec,
+};
 
 const MAX_URING_READ_BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -597,6 +602,10 @@ pub struct SceneConfig {
     /// inner traffic on `port` are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<SceneHttpConfig>,
+    /// 可选的端点级外部线协议编解码器冷配置；省略时默认 `tiangz-v1` v1 既有字节路径。
+    /// Optional endpoint-level external wire codec cold config; defaults to legacy `tiangz-v1` v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_wire_codec: Option<ExternalWireCodecConfig>,
 }
 
 /// 缺失字段用默认 None，显式 null 仍按原字段类型拒绝。
@@ -662,6 +671,38 @@ impl SceneConfig {
     /// Returns the local bind address; 0.0.0.0 is valid here only, never as a route.
     pub fn bind_ip(&self) -> &str {
         self.bind_ip.as_deref().unwrap_or(&self.inner_ip)
+    }
+
+    /// 校验并解析本 Scene 端点的外部线协议编解码器冷配置。
+    /// Validates and resolves this Scene endpoint's external wire codec cold configuration.
+    pub fn resolved_external_wire_codec(&self) -> Result<ResolvedExternalWireCodec> {
+        resolve_external_wire_codec(
+            self.external_wire_codec.as_ref(),
+            self.protocol.into(),
+            self.audience.into(),
+        )
+        .with_context(|| format!("scene {} has invalid externalWireCodec", self.name))
+    }
+}
+
+impl From<EndpointProtocol> for ExternalTransportKind {
+    fn from(protocol: EndpointProtocol) -> Self {
+        match protocol {
+            EndpointProtocol::Auto => Self::Auto,
+            EndpointProtocol::Tcp => Self::Tcp,
+            EndpointProtocol::WebSocket => Self::WebSocket,
+            EndpointProtocol::Kcp => Self::Kcp,
+        }
+    }
+}
+
+impl From<EndpointAudience> for ExternalEndpointAudience {
+    fn from(audience: EndpointAudience) -> Self {
+        match audience {
+            EndpointAudience::Mixed => Self::Mixed,
+            EndpointAudience::Inner => Self::Inner,
+            EndpointAudience::Outer => Self::Outer,
+        }
     }
 }
 
@@ -1503,6 +1544,7 @@ fn validate_runtime_config(config: &RuntimeConfig) -> Result<()> {
                 );
             }
         }
+        scene.resolved_external_wire_codec()?;
     }
     let listener_ports: HashSet<u16> = config
         .scenes
@@ -1738,6 +1780,7 @@ mod tests {
             static_map_ids: None,
             accept_dynamic_maps: None,
             http: None,
+            external_wire_codec: None,
         }
     }
 
@@ -2938,6 +2981,122 @@ mod tests {
         ] {
             let error = accepts(invalid).unwrap_err().to_string();
             assert!(error.contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn validates_scene_external_wire_codec_cold_config_and_defaults() {
+        // 省略时默认解析为 tiangz-v1 v1 零拷贝透传，兼容全部既有配置。
+        let default_scene = scene("gate_default", 7201);
+        let resolved = default_scene.resolved_external_wire_codec().unwrap();
+        assert!(resolved.is_zero_copy_passthrough());
+        validate_runtime_config(&RuntimeConfig {
+            process: process(None),
+            scenes: vec![default_scene],
+            known_scenes: vec![],
+        })
+        .unwrap();
+
+        // 合法外部逻辑消息编解码器与显式 outer/tcp 自定义增量分帧编解码器通过校验。
+        let mut outer_ws = scene("gate_ws_custom", 7202);
+        outer_ws.protocol = EndpointProtocol::WebSocket;
+        outer_ws.audience = EndpointAudience::Outer;
+        outer_ws.external_wire_codec = Some(
+            serde_json::from_value(serde_json::json!({
+                "codecId": "external-envelope-v1",
+                "version": 1,
+                "maxPendingRpcs": 64,
+                "pendingRpcTimeoutMs": 5000,
+                "maxExpansionRatio": 4
+            }))
+            .unwrap(),
+        );
+        let mut outer_tcp_custom = scene("gate_tcp_framer", 7203);
+        outer_tcp_custom.protocol = EndpointProtocol::Tcp;
+        outer_tcp_custom.audience = EndpointAudience::Outer;
+        outer_tcp_custom.external_wire_codec = Some(
+            serde_json::from_value(serde_json::json!({
+                "codecId": "custom-tcp-frame-v1",
+                "version": 1,
+                "maxPartialFrameBytes": 65536,
+                "partialFrameTimeoutMs": 2000
+            }))
+            .unwrap(),
+        );
+        validate_runtime_config(&RuntimeConfig {
+            process: process(None),
+            scenes: vec![outer_ws, outer_tcp_custom],
+            known_scenes: vec![],
+        })
+        .unwrap();
+
+        // 拒绝：未注册 codec、inner 非默认 codec、非 outer/tcp 启用自定义 TCP 分帧、非法扩张比与零帧上限。
+        let invalid_cases: Vec<(EndpointProtocol, EndpointAudience, serde_json::Value, &str)> = vec![
+            (
+                EndpointProtocol::Tcp,
+                EndpointAudience::Outer,
+                serde_json::json!({ "codecId": "not-registered", "version": 1 }),
+                "unregistered",
+            ),
+            (
+                EndpointProtocol::Tcp,
+                EndpointAudience::Inner,
+                serde_json::json!({ "codecId": "external-envelope-v1", "version": 1 }),
+                "inner endpoint",
+            ),
+            (
+                EndpointProtocol::Tcp,
+                EndpointAudience::Inner,
+                serde_json::json!({ "codecId": "tiangz-v1", "version": 1, "maxWireFrameBytes": 4096 }),
+                "inner endpoint",
+            ),
+            (
+                EndpointProtocol::Tcp,
+                EndpointAudience::Inner,
+                serde_json::json!({ "codecId": "tiangz-v1", "version": 1, "allowedMsgcodes": [10001] }),
+                "inner endpoint",
+            ),
+            (
+                EndpointProtocol::Auto,
+                EndpointAudience::Outer,
+                serde_json::json!({ "codecId": "custom-tcp-frame-v1", "version": 1 }),
+                "does not support transport",
+            ),
+            (
+                EndpointProtocol::Tcp,
+                EndpointAudience::Mixed,
+                serde_json::json!({ "codecId": "custom-tcp-frame-v1", "version": 1 }),
+                "audience=outer and protocol=tcp",
+            ),
+            (
+                EndpointProtocol::WebSocket,
+                EndpointAudience::Outer,
+                serde_json::json!({ "codecId": "external-envelope-v1", "version": 1, "maxExpansionRatio": 0 }),
+                "maxExpansionRatio",
+            ),
+            (
+                EndpointProtocol::Tcp,
+                EndpointAudience::Outer,
+                serde_json::json!({ "codecId": "external-envelope-v1", "version": 1, "maxWireFrameBytes": 0 }),
+                "maxWireFrameBytes",
+            ),
+        ];
+        for (protocol, audience, codec_json, expected) in invalid_cases {
+            let mut invalid = scene("gate_bad", 7210);
+            invalid.protocol = protocol;
+            invalid.audience = audience;
+            invalid.external_wire_codec = Some(serde_json::from_value(codec_json).unwrap());
+            let err = validate_runtime_config(&RuntimeConfig {
+                process: process(None),
+                scenes: vec![invalid],
+                known_scenes: vec![],
+            })
+            .unwrap_err();
+            let full = format!("{err:#}");
+            assert!(
+                full.contains(expected),
+                "expected '{expected}' in error: {full}"
+            );
         }
     }
 }

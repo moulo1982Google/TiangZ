@@ -271,4 +271,109 @@ mod kcp_audit_regressions {
         assert_eq!(read_u32(&buf, usize::MAX), None);
         assert_eq!(read_u64(&buf, usize::MAX - 3), None);
     }
+
+    #[test]
+    fn wave5b_kcp_message_boundary_roundtrips_external_wire_codec_and_zeros_budget() {
+        use tiangz_transport::external_wire_codec::{
+            EXTERNAL_ENVELOPE_V1_CODEC_ID, ExternalEndpointAudience, ExternalTransportKind,
+            ExternalWireCodecConfig, OutboundEncodeResult, decode_external_envelope_v1_client,
+            decode_standard_tiangz_frame, encode_external_envelope_v1_client,
+            encode_standard_tiangz_frame, resolve_external_wire_codec,
+        };
+
+        let kcp_budget = BufferBudget::new(128 * 1024);
+        let codec_budget = BufferBudget::new(64 * 1024);
+        let resolved = resolve_external_wire_codec(
+            Some(&ExternalWireCodecConfig {
+                codec_id: EXTERNAL_ENVELOPE_V1_CODEC_ID.into(),
+                version: 1,
+                max_expansion_ratio: Some(4),
+                ..Default::default()
+            }),
+            ExternalTransportKind::Kcp,
+            ExternalEndpointAudience::Outer,
+        )
+        .expect("resolve KCP external codec");
+        let mut session = resolved.create_session(101);
+
+        let mut client = KcpSession::new_with_budget(
+            88,
+            KcpConfig::for_profile(KcpProfile::Outer),
+            kcp_budget.clone(),
+        )
+        .expect("client kcp");
+        let mut server = KcpSession::new_with_budget(
+            88,
+            KcpConfig::for_profile(KcpProfile::Outer),
+            kcp_budget.clone(),
+        )
+        .expect("server kcp");
+
+        // 连续发送两条独立 KCP 可靠消息（1 条 RPC + 1 条大载荷推送跨 MTU 分片），核验 KCP 消息边界保持。
+        let msg1 = encode_external_envelope_v1_client(
+            10_401,
+            Some(0xDEAD_BEEF_0001),
+            b"\x0a\x04body",
+            false,
+        );
+        let large_push = vec![0x5A_u8; 2048];
+        let msg2 = encode_external_envelope_v1_client(10_402, None, &large_push, false);
+        client.send(&msg1).expect("send msg1");
+        client.send(&msg2).expect("send msg2");
+
+        let mut clock = 10_u32;
+        let mut received = Vec::new();
+        for _ in 0..40 {
+            client.update(clock).expect("client update");
+            while let Some(dgram) = client.take_output() {
+                server.input(&dgram).expect("server input");
+            }
+            server.update(clock).expect("server update");
+            while let Some(dgram) = server.take_output() {
+                client.input(&dgram).expect("client input");
+            }
+            while let Some(frame) = server.receive().expect("server receive") {
+                received.push(frame);
+            }
+            if received.len() == 2 {
+                break;
+            }
+            clock += 10;
+        }
+        assert_eq!(received.len(), 2, "KCP must preserve two distinct messages");
+
+        let std1 = session
+            .decode_inbound(&received[0], &codec_budget)
+            .expect("decode KCP msg1");
+        let std2 = session
+            .decode_inbound(&received[1], &codec_budget)
+            .expect("decode KCP msg2");
+        let (code1, Some(int_rpc1), body1) = decode_standard_tiangz_frame(&std1).unwrap() else {
+            panic!("expected internal rpc id");
+        };
+        let (code2, rpc2, body2) = decode_standard_tiangz_frame(&std2).unwrap();
+        assert_eq!(
+            (code1, body1.as_slice()),
+            (10_401, b"\x0a\x04body".as_slice())
+        );
+        assert_eq!((code2, rpc2, body2), (10_402, None, large_push));
+
+        let OutboundEncodeResult::Frame(reply_wire) = session
+            .encode_outbound(
+                &encode_standard_tiangz_frame(10_403, Some(int_rpc1), b"\x0a\x02ok"),
+                &codec_budget,
+            )
+            .expect("encode KCP reply")
+        else {
+            panic!("expected encoded KCP reply");
+        };
+        assert_eq!(
+            decode_external_envelope_v1_client(&reply_wire).unwrap(),
+            (10_403, Some(0xDEAD_BEEF_0001), b"\x0a\x02ok".to_vec())
+        );
+        assert_eq!(session.pending_rpc_count(), 0);
+        drop((client, server, session));
+        assert_eq!(codec_budget.snapshot().used_bytes, 0);
+        assert_eq!(kcp_budget.snapshot().used_bytes, 0);
+    }
 }

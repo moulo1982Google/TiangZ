@@ -20,6 +20,7 @@ use bytes::Bytes;
 #[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
 use bytes::{Buf, BytesMut};
 use tiangz_transport::buffer_budget::{BufferBudget, BufferReservation};
+use tiangz_transport::external_wire_codec::ExternalWireCodecSession;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{EndpointAudience, IoBackendKind, ProcessNetworkConfig, SceneConfig};
@@ -42,6 +43,9 @@ pub(crate) struct ConnectionWriter {
     pub(crate) queued_bytes: Arc<AtomicUsize>,
     pub(crate) queued_frames: Arc<AtomicUsize>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
+    /// 外部非默认编解码器会话；内部连接与默认 `tiangz-v1` 透传连接为 `None`。
+    /// Per-connection external wire codec session; `None` for inner and default `tiangz-v1` passthrough connections.
+    pub(crate) external_codec: Option<Arc<Mutex<ExternalWireCodecSession>>>,
 }
 
 pub(crate) struct ConnectionWriteBatch {
@@ -124,6 +128,8 @@ pub(crate) enum ConnectionQueueError {
     Full,
     /// 暂存的帧在写期限内没有任何进展。 / Spilled frames made no progress within the write deadline.
     Stalled,
+    /// 外部线协议编解码器出站编码失败。 / External wire codec failed to encode an outbound frame.
+    CodecEncodeFailed,
     Closed,
 }
 
@@ -135,6 +141,7 @@ impl std::fmt::Display for ConnectionQueueError {
             Self::FrameLimit => "connection outbound frame queue is full",
             Self::Full => "connection outbound batch queue is full",
             Self::Stalled => "connection outbound made no progress within the write deadline",
+            Self::CodecEncodeFailed => "external wire codec outbound encode failed",
             Self::Closed => "connection outbound queue is closed",
         })
     }
@@ -231,17 +238,29 @@ pub(crate) fn validate_connection_audience(
 pub(crate) struct RawFrameDecoder {
     buffered: BytesMut,
     next_frame_len: Option<usize>,
+    max_frame_len: usize,
 }
 
 #[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
 impl RawFrameDecoder {
+    #[cfg(test)]
     pub(crate) fn new(capacity: usize, first_frame_len: Option<usize>) -> Result<Self> {
+        Self::with_max_frame_len(capacity, first_frame_len, MAX_FRAME_LEN)
+    }
+
+    pub(crate) fn with_max_frame_len(
+        capacity: usize,
+        first_frame_len: Option<usize>,
+        max_frame_len: usize,
+    ) -> Result<Self> {
+        let max_frame_len = max_frame_len.clamp(2, MAX_FRAME_LEN);
         if let Some(length) = first_frame_len {
-            validate_frame_length(length)?;
+            validate_frame_length_with_limit(length, max_frame_len)?;
         }
         Ok(Self {
             buffered: BytesMut::with_capacity(capacity),
             next_frame_len: first_frame_len,
+            max_frame_len,
         })
     }
 
@@ -257,7 +276,7 @@ impl RawFrameDecoder {
                     return Ok(None);
                 }
                 let length = u32::from_be_bytes(self.buffered[..4].try_into().unwrap()) as usize;
-                validate_frame_length(length)?;
+                validate_frame_length_with_limit(length, self.max_frame_len)?;
                 self.buffered.advance(4);
                 self.next_frame_len = Some(length);
                 length
@@ -269,6 +288,15 @@ impl RawFrameDecoder {
         self.next_frame_len = None;
         Ok(Some(self.buffered.split_to(length).freeze()))
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", feature = "io-uring")))]
+fn validate_frame_length_with_limit(length: usize, max_frame_len: usize) -> Result<()> {
+    validate_frame_length(length)?;
+    if length > max_frame_len {
+        bail!("frame length {length} exceeds endpoint maxWireFrameBytes ({max_frame_len})");
+    }
+    Ok(())
 }
 
 pub(crate) struct EndpointContext {
@@ -354,6 +382,7 @@ mod tests {
                     shutdown_tx,
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
                     queued_frames: Arc::new(AtomicUsize::new(0)),
+                    external_codec: None,
                 },
                 receiver,
             )
@@ -401,6 +430,7 @@ mod tests {
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             queued_frames: Arc::new(AtomicUsize::new(0)),
             shutdown_tx,
+            external_codec: None,
         };
         try_queue_connection_batch(
             &writer,
@@ -453,6 +483,7 @@ mod tests {
                 queued_bytes: Arc::new(AtomicUsize::new(bytes)),
                 queued_frames: Arc::new(AtomicUsize::new(frames)),
                 shutdown_tx,
+                external_codec: None,
             };
             assert_eq!(
                 try_queue_connection_frame(&writer, Bytes::from_static(&[2, 3])),
@@ -486,5 +517,27 @@ mod tests {
         let mut decoder = RawFrameDecoder::new(16, Some(2)).unwrap();
         decoder.push(&[9, 8]);
         assert_eq!(decoder.next_frame().unwrap().unwrap().as_ref(), &[9, 8]);
+    }
+
+    #[test]
+    fn decoder_enforces_custom_endpoint_max_wire_frame_bytes() {
+        assert!(RawFrameDecoder::with_max_frame_len(32, Some(9), 8).is_err());
+        let mut decoder = RawFrameDecoder::with_max_frame_len(32, None, 8).unwrap();
+        let mut ok_input = Vec::new();
+        ok_input.extend_from_slice(&8_u32.to_be_bytes());
+        ok_input.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        decoder.push(&ok_input);
+        assert_eq!(
+            decoder.next_frame().unwrap().unwrap().as_ref(),
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        decoder.push(&9_u32.to_be_bytes());
+        assert!(
+            decoder
+                .next_frame()
+                .unwrap_err()
+                .to_string()
+                .contains("maxWireFrameBytes")
+        );
     }
 }

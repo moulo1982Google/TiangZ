@@ -80,6 +80,7 @@ impl Fixture {
                 static_map_ids: None,
                 accept_dynamic_maps: None,
                 http: None,
+                external_wire_codec: None,
             },
             event_tx: ProcessEventSender {
                 control_sender,

@@ -28,6 +28,9 @@ pub(super) struct AcceptedTcp {
     pub(super) writer: OwnedWriteHalf,
     pub(super) kind: ConnectionKind,
     pub(super) first_frame_len: Option<usize>,
+    /// 显式 `outer/tcp` 自定义增量分帧端点在握手期限内收到的原始前导字节（不作大端长度消费）。
+    /// Raw initial preamble bytes received within the handshake deadline for custom-framer `outer/tcp` endpoints.
+    pub(super) initial_bytes: Vec<u8>,
 }
 
 pub(super) enum AcceptedConnection {
@@ -35,31 +38,68 @@ pub(super) enum AcceptedConnection {
     WebSocket(Box<AcceptedWebSocket>),
 }
 
-/// 完成连接协议握手；关闭的对端不会注册到 writer 表。 / Negotiates the connection before a closed peer can enter the writer map.
+/// 完成连接协议握手（默认标准帧上限与标准分帧）；关闭的对端不会注册到 writer 表。
+/// Negotiates the connection with standard framing; a closed peer never enters the writer map.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn accept_connection(
     stream: TcpStream,
     protocol: EndpointProtocol,
     audience: EndpointAudience,
 ) -> Result<Option<AcceptedConnection>> {
-    accept_until(
+    accept_connection_with_options(stream, protocol, audience, MAX_FRAME_LEN, false).await
+}
+
+/// 完成连接协议握手，支持按外部编解码器配置自定义 WebSocket 帧上限与 `outer/tcp` 自定义分帧前导。
+/// Negotiates the connection with per-endpoint WebSocket wire limits and optional custom TCP framer preamble handling.
+pub(super) async fn accept_connection_with_options(
+    stream: TcpStream,
+    protocol: EndpointProtocol,
+    audience: EndpointAudience,
+    max_wire_frame_bytes: usize,
+    uses_custom_tcp_framer: bool,
+) -> Result<Option<AcceptedConnection>> {
+    accept_until_with_options(
         stream,
         protocol,
         audience,
         Instant::now() + HANDSHAKE_TIMEOUT,
+        max_wire_frame_bytes,
+        uses_custom_tcp_framer,
     )
     .await
 }
 
 /// 全部流握手阶段消耗同一单调期限，超时后丢弃流。 / Shares one monotonic deadline across all stream handshake stages and drops the stream on timeout.
+#[cfg(test)]
 async fn accept_until(
     stream: TcpStream,
     protocol: EndpointProtocol,
     audience: EndpointAudience,
     deadline: Instant,
 ) -> Result<Option<AcceptedConnection>> {
-    timeout_at(deadline, negotiate_connection(stream, protocol, audience))
-        .await
-        .context("connection handshake timed out")?
+    accept_until_with_options(stream, protocol, audience, deadline, MAX_FRAME_LEN, false).await
+}
+
+async fn accept_until_with_options(
+    stream: TcpStream,
+    protocol: EndpointProtocol,
+    audience: EndpointAudience,
+    deadline: Instant,
+    max_wire_frame_bytes: usize,
+    uses_custom_tcp_framer: bool,
+) -> Result<Option<AcceptedConnection>> {
+    timeout_at(
+        deadline,
+        negotiate_connection(
+            stream,
+            protocol,
+            audience,
+            max_wire_frame_bytes,
+            uses_custom_tcp_framer,
+        ),
+    )
+    .await
+    .context("connection handshake timed out")?
 }
 
 /// 消费探测前缀后原样重放；等待分片时不重复 peek 已经可读的数据。 / Replays the consumed prefix and never polls an already-readable partial peek in a loop.
@@ -67,7 +107,31 @@ async fn negotiate_connection(
     mut stream: TcpStream,
     protocol: EndpointProtocol,
     audience: EndpointAudience,
+    max_wire_frame_bytes: usize,
+    uses_custom_tcp_framer: bool,
 ) -> Result<Option<AcceptedConnection>> {
+    if uses_custom_tcp_framer {
+        if protocol != EndpointProtocol::Tcp || audience != EndpointAudience::Outer {
+            bail!("custom TCP incremental framer requires explicit outer/tcp endpoint");
+        }
+        let (mut reader, writer) = stream.into_split();
+        // 在同一握手期限内等待首字节到达，避免空闲预连在 writer 注册前无限占位；
+        // 上限不超过 MIN_PARTIAL_FRAME_BYTES(16)，保证合法最小 maxPartialFrameBytes 下的首包粘包不会误触上限。
+        // Wait within the handshake budget for at least one preamble byte capped at MIN_PARTIAL_FRAME_BYTES (16)
+        // so valid sticky packets under small maxPartialFrameBytes never overflow the initial buffer.
+        let mut scratch = [0_u8; 16];
+        let read = reader.read(&mut scratch).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(AcceptedConnection::Tcp(AcceptedTcp {
+            reader,
+            writer,
+            kind: ConnectionKind::External,
+            first_frame_len: None,
+            initial_bytes: scratch[..read].to_vec(),
+        })));
+    }
     let mut prefix = Cursor::new([0_u8; 3]);
     prefix.set_position(3);
     let is_websocket = match protocol {
@@ -90,9 +154,10 @@ async fn negotiate_connection(
         let stream = join(prefix.chain(reader), writer);
         // 在载荷分配和分片重组阶段应用同一逻辑帧上限，而非接收完成后才拒绝。
         // Apply the logical frame bound during allocation/reassembly, before a full receive.
+        let ws_limit = max_wire_frame_bytes.clamp(2, MAX_FRAME_LEN);
         let config = WebSocketConfig::default()
-            .max_frame_size(Some(MAX_FRAME_LEN))
-            .max_message_size(Some(MAX_FRAME_LEN));
+            .max_frame_size(Some(ws_limit))
+            .max_message_size(Some(ws_limit));
         return Ok(Some(AcceptedConnection::WebSocket(Box::new(
             accept_async_with_config(stream, Some(config)).await?,
         ))));
@@ -107,6 +172,7 @@ async fn negotiate_connection(
         writer,
         kind,
         first_frame_len,
+        initial_bytes: Vec::new(),
     })))
 }
 

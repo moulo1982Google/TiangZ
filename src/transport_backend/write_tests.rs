@@ -20,6 +20,7 @@ fn queued(
         shutdown_tx,
         queued_bytes: Arc::new(AtomicUsize::new(0)),
         queued_frames: Arc::new(AtomicUsize::new(0)),
+        external_codec: None,
     };
     try_queue_connection_batch(&writer, ConnectionWriteBatch::from_frames(frames)).unwrap();
     (writer, receiver, shutdown_rx)
