@@ -1,10 +1,10 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { assertValidNativeWorkspace, toNativeCamelCase } from "@tiangz/native-language-core";
+import { toNativeCamelCase } from "@tiangz/native-language-core";
 import { loadGameModuleCatalog } from "./game_module_catalog.mjs";
-import { collectNativeFiles, moduleNativeGlobalName } from "./module_native.mjs";
+import { loadModuleNativeSchema, moduleNativeGlobalName } from "./module_native.mjs";
 import { modelModuleBoundaryPlugin } from "./module_model_build_support.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -34,8 +34,10 @@ try {
   result.ok = true;
   result.status = "passed";
 } catch (error) {
-  result.status = error?.code === "tiangz.model.check-unavailable" ? "unavailable" : "failed";
-  result.diagnostics.push({ code: error?.code ?? "tiangz.model.load-failed", message: error?.message ?? String(error),
+  const unavailable = error?.code === "tiangz.model.check-unavailable"
+    || (typeof error?.message === "string" && error.message.includes("Native execution is unavailable during Model export checks:"));
+  result.status = unavailable ? "unavailable" : "failed";
+  result.diagnostics.push({ code: unavailable ? "tiangz.model.check-unavailable" : (error?.code ?? "tiangz.model.load-failed"), message: error?.message ?? String(error),
     ...(error?.moduleId ? { moduleId: error.moduleId } : {}), ...(error?.exportPath ? { exportPath: error.exportPath } : {}),
     ...(Array.isArray(error?.errors) ? { causes: error.errors.map(item => ({ message: item.text, location: item.location })) } : {}) });
 }
@@ -44,9 +46,7 @@ process.exitCode = result.ok ? 0 : 1;
 
 /** 绑定名称和方法只从所选模块声明/schema 推导；方法调用始终拒绝，不能伪造 Native 结果。 / Derive declared bindings and reject all Native calls rather than inventing results. */
 async function installNativeCheckBindings(module) {
-  const sources = await Promise.all((await collectNativeFiles(module.native.source)).filter(file => file.endsWith(".native"))
-    .map(async uri => ({ uri, text: await readFile(uri, "utf8") })));
-  const schema = assertValidNativeWorkspace(sources);
+  const { schema, legacyWorkers, binaryWorkers } = await loadModuleNativeSchema(module);
   const deny = operation => () => { throw Object.assign(new Error(`Native execution is unavailable during Model export checks: ${module.id}:${operation}`),
     { code: "tiangz.model.check-unavailable", moduleId: module.id }); };
   const operations = Object.create(null);
@@ -54,10 +54,20 @@ async function installNativeCheckBindings(module) {
   const globalName = moduleNativeGlobalName(module.id);
   Object.defineProperty(globalThis, globalName, { value: Object.freeze(operations) });
   const workers = Object.create(null);
-  for (const worker of module.native.relative.workers ?? []) workers[worker.name] = Object.freeze({
+  for (const worker of legacyWorkers) workers[worker.name] = Object.freeze({
     call: deny(`${worker.name}.call`), drain: deny(`${worker.name}.drain`), stats: deny(`${worker.name}.stats`),
   });
   Object.defineProperty(globalThis, `${globalName}_workers`, { value: Object.freeze(workers) });
+  if (binaryWorkers.length > 0) {
+    Object.defineProperty(globalThis, `${globalName}_workers_binary_host`, { value: Object.freeze({
+      submitBinary: deny("binary.submit"),
+      awaitBinary: deny("binary.await"),
+      cancelBinary: deny("binary.cancel"),
+      releaseBinary: deny("binary.release"),
+      drain: deny("binary.drain"),
+      stats: deny("binary.stats"),
+    }) });
+  }
   if (!Object.hasOwn(globalThis, "__tiangzModuleNativeFingerprint")) {
     Object.defineProperty(globalThis, "__tiangzModuleNativeFingerprint", { value: "model-export-check-only" });
   }

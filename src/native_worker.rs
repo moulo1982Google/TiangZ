@@ -49,7 +49,6 @@ pub(crate) struct WorkerSpec {
 
 /// 二进制 v2 Native Worker 启动声明；定义容量、帧上限、预算与受控计算函数。
 /// Binary v2 Native Worker startup specification defining capacity, frame caps, budgets, and compute entry.
-#[allow(dead_code)]
 pub(crate) struct BinaryWorkerSpec {
     pub name: &'static str,
     pub capacity: usize,
@@ -63,7 +62,6 @@ pub(crate) struct BinaryWorkerSpec {
 /// 进程级 Native Worker 在途字节与待交付项数预算配置。
 /// Process-wide in-flight byte and pending-delivery budget configuration for Native Workers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct ProcessBudgetConfig {
     pub max_in_flight_bytes: usize,
     pub max_pending_deliveries: usize,
@@ -103,6 +101,13 @@ impl WorkerContext {
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    /// 返回协作取消标志的共享句柄，供组合宿主桥接到模块生成的 WorkerContext。
+    /// Returns a shared handle to the cooperative cancellation flag for bridging into module-generated WorkerContext.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
 }
 
 /// Native Worker 跨边界类型化错误码，区分参数、容量、撤单、帧格式与异常终止。
@@ -139,6 +144,25 @@ impl WorkerErrorCode {
             Self::Unavailable => "UNAVAILABLE",
         }
     }
+
+    /// 按稳定大写错误码字符串还原宿主错误码；未知字符串回落到 Unavailable。
+    /// Maps a stable uppercase error code string back to a host error code, falling back to Unavailable.
+    #[allow(dead_code)]
+    pub(crate) fn from_code_str(code: &str) -> Self {
+        match code {
+            "INVALID_ARGUMENT" => Self::InvalidArgument,
+            "OVERLOADED" => Self::Overloaded,
+            "DRAINING" => Self::Draining,
+            "CANCELLED" => Self::Cancelled,
+            "INPUT_TOO_LARGE" => Self::InputTooLarge,
+            "OUTPUT_TOO_LARGE" => Self::OutputTooLarge,
+            "COMPUTATION_PANICKED" => Self::ComputationPanicked,
+            "WORKER_TERMINATED" => Self::WorkerTerminated,
+            "PROTOCOL_FRAME" => Self::ProtocolFrame,
+            "UNAVAILABLE" => Self::Unavailable,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 /// Native Worker 类型化错误；跨 V8 序列化时保证消息字节长度有界。
@@ -157,6 +181,13 @@ impl WorkerError {
             code,
             message: message.into(),
         }
+    }
+
+    /// 按稳定大写错误码字符串与消息构造宿主 WorkerError，供模块生成错误桥接使用。
+    /// Constructs a host WorkerError from a stable uppercase code string and message for bridging module-generated errors.
+    #[allow(dead_code)]
+    pub(crate) fn from_code_str(code: &str, message: impl Into<String>) -> Self {
+        Self::new(WorkerErrorCode::from_code_str(code), message)
     }
 
     /// 参数错误。 / Invalid argument error.
@@ -1944,7 +1975,6 @@ impl Registry {
 
     /// 启动期同时创建字符串与二进制 v2 Worker 清单及进程级预算上限。
     /// Creates a startup catalog containing both string and binary v2 workers under a shared process budget.
-    #[allow(dead_code)]
     pub fn new_with_binary(
         text_specs: Vec<WorkerSpec>,
         binary_specs: Vec<BinaryWorkerSpec>,
@@ -4256,5 +4286,230 @@ mod tests {
         assert!(lock_unpoisoned(&reg.delivery_metrics.async_guards).is_empty());
         assert_eq!(reg.budget_snapshot().pending_deliveries, 0);
         assert_eq!(reg.budget_snapshot().in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn worker_error_code_str_round_trip_and_cancel_flag_bridge() {
+        let all = [
+            WorkerErrorCode::InvalidArgument,
+            WorkerErrorCode::Overloaded,
+            WorkerErrorCode::Draining,
+            WorkerErrorCode::Cancelled,
+            WorkerErrorCode::InputTooLarge,
+            WorkerErrorCode::OutputTooLarge,
+            WorkerErrorCode::ComputationPanicked,
+            WorkerErrorCode::WorkerTerminated,
+            WorkerErrorCode::ProtocolFrame,
+            WorkerErrorCode::Unavailable,
+        ];
+        for code in all {
+            assert_eq!(WorkerErrorCode::from_code_str(code.as_str()), code);
+            let bridged = WorkerError::from_code_str(code.as_str(), "detail");
+            assert_eq!(bridged.code, code);
+            assert_eq!(bridged.message, "detail");
+        }
+        assert_eq!(
+            WorkerErrorCode::from_code_str("UNKNOWN_CODE"),
+            WorkerErrorCode::Unavailable
+        );
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let cx = WorkerContext {
+            cancelled: Arc::clone(&flag),
+        };
+        let bridged_flag = cx.cancel_flag();
+        assert!(!bridged_flag.load(Ordering::Acquire));
+        flag.store(true, Ordering::Release);
+        assert!(bridged_flag.load(Ordering::Acquire));
+        assert!(cx.is_cancelled());
+    }
+
+    #[test]
+    fn queue_state_unlink_fifo_covers_middle_tail_head_and_singleton() {
+        fn dummy_job() -> SlotJob {
+            let (tx, _rx) = oneshot::channel();
+            SlotJob {
+                payload: JobPayload::Text(String::new()),
+                enqueued: Instant::now(),
+                input_lease: None,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                reply: JobReply::Text(tx),
+            }
+        }
+
+        let mut q = QueueState::new(5, u32::MAX);
+        let h0 = q.alloc_and_push_fifo(1, 1, dummy_job()).unwrap();
+        let h1 = q.alloc_and_push_fifo(1, 1, dummy_job()).unwrap();
+        let h2 = q.alloc_and_push_fifo(1, 1, dummy_job()).unwrap();
+        let h3 = q.alloc_and_push_fifo(1, 1, dummy_job()).unwrap();
+        let (s0, s1, s2, s3) = (
+            h0.slot_index as usize,
+            h1.slot_index as usize,
+            h2.slot_index as usize,
+            h3.slot_index as usize,
+        );
+        // 初始链表：s0 <-> s1 <-> s2 <-> s3 / Initial list: s0 <-> s1 <-> s2 <-> s3
+        assert_eq!(q.fifo_head, Some(s0));
+        assert_eq!(q.fifo_tail, Some(s3));
+        assert_eq!(q.queued_count, 4);
+
+        // 1) 摘除中部节点 s1（prev=Some(s0), next=Some(s2)）
+        // 1) Unlink middle node s1 (prev=Some(s0), next=Some(s2))
+        q.unlink_fifo(s1);
+        q.settle_slot(s1, TerminalKind::QueuedCancelled);
+        assert_eq!(q.fifo_head, Some(s0));
+        assert_eq!(q.fifo_tail, Some(s3));
+        assert_eq!(q.slots[s0].prev, None);
+        assert_eq!(q.slots[s0].next, Some(s2));
+        assert_eq!(q.slots[s2].prev, Some(s0));
+        assert_eq!(q.slots[s2].next, Some(s3));
+        assert_eq!(q.queued_count, 3);
+
+        // 2) 摘除尾部节点 s3（prev=Some(s2), next=None）
+        // 2) Unlink tail node s3 (prev=Some(s2), next=None)
+        q.unlink_fifo(s3);
+        q.settle_slot(s3, TerminalKind::QueuedCancelled);
+        assert_eq!(q.fifo_head, Some(s0));
+        assert_eq!(q.fifo_tail, Some(s2));
+        assert_eq!(q.slots[s2].prev, Some(s0));
+        assert_eq!(q.slots[s2].next, None);
+        assert_eq!(q.queued_count, 2);
+
+        // 3) 摘除头部节点 s0（prev=None, next=Some(s2)）
+        // 3) Unlink head node s0 (prev=None, next=Some(s2))
+        q.unlink_fifo(s0);
+        q.settle_slot(s0, TerminalKind::QueuedCancelled);
+        assert_eq!(q.fifo_head, Some(s2));
+        assert_eq!(q.fifo_tail, Some(s2));
+        assert_eq!(q.slots[s2].prev, None);
+        assert_eq!(q.slots[s2].next, None);
+        assert_eq!(q.queued_count, 1);
+
+        // 4) 摘除唯一节点 s2（prev=None, next=None）
+        // 4) Unlink singleton node s2 (prev=None, next=None)
+        q.unlink_fifo(s2);
+        q.settle_slot(s2, TerminalKind::QueuedCancelled);
+        assert_eq!(q.fifo_head, None);
+        assert_eq!(q.fifo_tail, None);
+        assert_eq!(q.queued_count, 0);
+        assert_eq!(q.stats.pending, 0);
+        assert_eq!(q.stats.cancelled, 4);
+    }
+
+    #[tokio::test]
+    async fn binary_unlink_fifo_middle_tail_head_cancel_preserves_order_and_reuses_slots() {
+        static UNLINK_GATE: OnceLock<(Mutex<(bool, bool)>, Condvar)> = OnceLock::new();
+        static UNLINK_EXECUTED: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+
+        fn gated_compute(input: Vec<u8>, _cx: &WorkerContext) -> Result<Vec<u8>, WorkerError> {
+            let mut reader = BinaryFrameReader::from_request(&input, None)?;
+            let op_id = reader.header().op_id;
+            let tag = reader.read_u32()?;
+            reader.finish()?;
+            UNLINK_EXECUTED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .push(tag);
+            if tag == 1 {
+                let (lock, cv) =
+                    UNLINK_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                drop(cv.wait_while(state, |s| !s.1).unwrap());
+            }
+            Ok(encode_u32_response(op_id, tag))
+        }
+
+        let registry = Registry::new_with_binary(
+            vec![],
+            vec![BinaryWorkerSpec {
+                name: "unlink-order",
+                capacity: 5,
+                max_input_bytes: 32,
+                max_output_bytes: 32,
+                max_in_flight_bytes: 64 * 1024,
+                max_pending_deliveries: 32,
+                compute: gated_compute,
+            }],
+            ProcessBudgetConfig::default(),
+        )
+        .unwrap();
+
+        let task1 = registry
+            .submit_binary("unlink-order", &encode_u32_request(1, 1))
+            .unwrap();
+        let (lock, cv) = UNLINK_GATE.get_or_init(|| (Mutex::new((false, false)), Condvar::new()));
+        {
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |s| !s.0).unwrap());
+        }
+
+        // 排队 [2(head), 3(middle), 4(middle), 5(tail)]。
+        // Queue [2(head), 3(middle), 4(middle), 5(tail)].
+        let task2 = registry
+            .submit_binary("unlink-order", &encode_u32_request(2, 2))
+            .unwrap();
+        let task3 = registry
+            .submit_binary("unlink-order", &encode_u32_request(3, 3))
+            .unwrap();
+        let task4 = registry
+            .submit_binary("unlink-order", &encode_u32_request(4, 4))
+            .unwrap();
+        let task5 = registry
+            .submit_binary("unlink-order", &encode_u32_request(5, 5))
+            .unwrap();
+
+        // 依次撤除中部 3 与尾部 5，再追加 6、7（检验 fifo_tail 维护正确与空槽复用），最后撤除头部 2。
+        // Cancel middle (3) and tail (5), append 6 and 7 (verifying fifo_tail and slot reuse), then cancel head (2).
+        assert_eq!(registry.cancel(task3.handle()), CancelAck::Removed);
+        assert_eq!(registry.cancel(task5.handle()), CancelAck::Removed);
+        let task6 = registry
+            .submit_binary("unlink-order", &encode_u32_request(6, 6))
+            .unwrap();
+        let task7 = registry
+            .submit_binary("unlink-order", &encode_u32_request(7, 7))
+            .unwrap();
+        assert_eq!(registry.cancel(task2.handle()), CancelAck::Removed);
+
+        {
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(
+            task3.wait().await.unwrap_err().code,
+            WorkerErrorCode::Cancelled
+        );
+        assert_eq!(
+            task5.wait().await.unwrap_err().code,
+            WorkerErrorCode::Cancelled
+        );
+        assert_eq!(
+            task2.wait().await.unwrap_err().code,
+            WorkerErrorCode::Cancelled
+        );
+
+        for (task, expected) in [(task1, 1u32), (task4, 4), (task6, 6), (task7, 7)] {
+            let frame = task.wait().await.unwrap();
+            let mut reader = BinaryFrameReader::from_response(&frame, Some(expected)).unwrap();
+            assert_eq!(reader.read_u32().unwrap(), expected);
+            reader.finish().unwrap();
+        }
+
+        let executed = UNLINK_EXECUTED.get().unwrap().lock().unwrap().clone();
+        assert_eq!(executed, vec![1, 4, 6, 7]);
+
+        registry.workers.get("unlink-order").unwrap().drain().await;
+        let stats = registry.workers.get("unlink-order").unwrap().stats();
+        assert_eq!(stats.pending, 0);
+        assert_eq!(stats.completed, 4);
+        assert_eq!(stats.cancelled, 3);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.in_flight_bytes, 0);
+        assert_eq!(stats.pending_deliveries, 0);
+        assert_eq!(registry.pending(), 0);
     }
 }

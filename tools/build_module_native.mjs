@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile, realpath, symlink, copyFile } from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { nativeRustWorkerDispatchName } from "@tiangz/native-language-core";
 import { loadGameModuleCatalog } from "./game_module_catalog.mjs";
-import { moduleNativeFingerprint } from "./module_native.mjs";
+import { loadModuleNativeSchema, moduleNativeFingerprint, resolveBinaryWorkerBudgets } from "./module_native.mjs";
 import { assertNativeDenoIdentity, assertNativeHostIdentity } from "./module_native_dependencies.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -31,8 +32,13 @@ const directory = path.join(root, "temp", "module-native-build", catalog.graphHa
 const targetDirectory = path.join(process.env.CARGO_TARGET_DIR ? path.resolve(root, process.env.CARGO_TARGET_DIR, "module-native") : path.join(root, "temp", "module-native-target"), catalog.graphHash);
 await mkdir(directory, { recursive: true });
 const fingerprint = await moduleNativeFingerprint(catalog);
+const moduleEntries = await Promise.all(modules.map(async (module, index) => ({
+  index,
+  module,
+  ...(await loadModuleNativeSchema(module)),
+})));
 const dependencies = [];
-for (const [index, module] of modules.entries()) {
+for (const { index, module } of moduleEntries) {
   const crateRoot = await realpath(module.native.crate);
   const metadata = run("cargo", ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", path.join(crateRoot, "Cargo.toml")], { capture: true });
   const packages = JSON.parse(metadata).packages;
@@ -48,11 +54,33 @@ manifest = manifest.replace("[package]", `[package]\nautobins = false\nbuild = $
   .replace("[dependencies]", `[dependencies]\n${dependencies.join("\n")}`);
 manifest += `\n[workspace]\n\n[[bin]]\nname = "TiangZ"\npath = ${quote(path.join(root, "src/main.rs"))}\n`;
 await writeFile(path.join(directory, "Cargo.toml"), manifest);
+const hasBinaryWorkers = moduleEntries.some((entry) => entry.binaryWorkers.length > 0);
+const schemaAssertions = hasBinaryWorkers
+  ? `const fn __tiangz_str_eq(a: &str, b: &str) -> bool { let (a, b) = (a.as_bytes(), b.as_bytes()); if a.len() != b.len() { return false; } let mut i = 0; while i < a.len() { if a[i] != b[i] { return false; } i += 1; } true }\n` +
+    moduleEntries.filter((entry) => entry.binaryWorkers.length > 0).map(({ index, module, workerDescriptor }) => {
+      const opChecks = workerDescriptor.operations.map((op, opIdx) =>
+        `assert!(tiangz_module_${index}::generated::native_workers::WORKER_OPERATION_DESCRIPTORS[${opIdx}].op_id == ${op.opId}, "module ${module.id} worker opId mismatch; run codegen_module_native.mjs");\n` +
+        `assert!(__tiangz_str_eq(tiangz_module_${index}::generated::native_workers::WORKER_OPERATION_DESCRIPTORS[${opIdx}].worker_name, ${quote(op.workerName)}), "module ${module.id} worker name mismatch; run codegen_module_native.mjs");\n` +
+        `assert!(__tiangz_str_eq(tiangz_module_${index}::generated::native_workers::WORKER_OPERATION_DESCRIPTORS[${opIdx}].op_name, ${quote(op.opName)}), "module ${module.id} worker op name mismatch; run codegen_module_native.mjs");\n` +
+        `assert!(__tiangz_str_eq(tiangz_module_${index}::generated::native_workers::WORKER_OPERATION_DESCRIPTORS[${opIdx}].schema_fingerprint, ${quote(op.schemaFingerprint)}), "module ${module.id} worker op schemaFingerprint mismatch; run codegen_module_native.mjs");`,
+      ).join("\n");
+      return `const _: () = {\n` +
+        `assert!(__tiangz_str_eq(tiangz_module_${index}::generated::native_workers::WORKER_SCHEMA_FINGERPRINT, ${quote(workerDescriptor.schemaFingerprint)}), "module ${module.id} native_workers.rs schemaFingerprint mismatch; run codegen_module_native.mjs");\n` +
+        `assert!(tiangz_module_${index}::generated::native_workers::WORKER_OPERATION_DESCRIPTORS.len() == ${workerDescriptor.operations.length}, "module ${module.id} native_workers.rs operation count mismatch; run codegen_module_native.mjs");\n` +
+        `${opChecks}\n};\n`;
+    }).join("")
+  : "";
 const bridge = path.join(directory, "bridge.rs");
 await writeFile(bridge,
   `pub(crate) const FINGERPRINT: &str = ${quote(fingerprint)};\n` +
-  `pub(crate) fn workers() -> Vec<crate::native_worker::WorkerSpec> { vec![${modules.flatMap((module, index) => (module.native.relative.workers ?? []).map(worker =>
+  schemaAssertions +
+  `pub(crate) fn workers() -> Vec<crate::native_worker::WorkerSpec> { vec![${moduleEntries.flatMap(({ module, index, legacyWorkers }) => legacyWorkers.map(worker =>
     `crate::native_worker::WorkerSpec { name: ${quote(`${module.id}::${worker.name}`)}, capacity: ${worker.capacity}, max_input_bytes: ${worker.maxInputBytes}, max_output_bytes: ${worker.maxOutputBytes}, compute: tiangz_module_${index}::native_data::worker_${worker.name} }`)).join(",")}] }\n` +
+  `pub(crate) fn binary_workers() -> Vec<crate::native_worker::BinaryWorkerSpec> { vec![${moduleEntries.flatMap(({ module, index, binaryWorkers }) => binaryWorkers.map(worker => {
+    const { maxInFlightBytes, maxPendingDeliveries } = resolveBinaryWorkerBudgets(worker);
+    const dispatchName = nativeRustWorkerDispatchName(worker.name);
+    return `crate::native_worker::BinaryWorkerSpec { name: ${quote(`${module.id}::${worker.name}`)}, capacity: ${worker.capacity}, max_input_bytes: ${worker.maxInputBytes}, max_output_bytes: ${worker.maxOutputBytes}, max_in_flight_bytes: ${maxInFlightBytes}, max_pending_deliveries: ${maxPendingDeliveries}, compute: |input: Vec<u8>, cx: &crate::native_worker::WorkerContext| { let mod_cx = tiangz_module_${index}::generated::native_workers::WorkerContext::new(cx.cancel_flag()); tiangz_module_${index}::generated::native_workers::${dispatchName}(input, &mod_cx, ${worker.maxOutputBytes}).map_err(|err| crate::native_worker::WorkerError::from_code_str(err.code.as_str(), err.message)) } }`;
+  })).join(",")}] }\n` +
   `pub(crate) fn extensions() -> Vec<deno_core::Extension> { vec![${modules.map((_, index) => `tiangz_module_${index}::extension()`).join(",")}] }\n` +
   `pub(crate) fn configure_project_root(root: &std::path::Path) -> anyhow::Result<()> { let _ = root; ${modules.map((module, index) => module.native.relative.configureProjectRoot ? `tiangz_module_${index}::configure_project_root(root).map_err(|error| anyhow::anyhow!("module {} resource root: {}", ${quote(module.id)}, error))?;` : "").join("\n")} Ok(()) }\n` +
   `pub(crate) fn bootstraps() -> &'static [(&'static str, &'static str)] { &[${modules.map((module, index) => `(${quote(module.id)}, tiangz_module_${index}::BOOTSTRAP)`).join(",")}] }\n`);

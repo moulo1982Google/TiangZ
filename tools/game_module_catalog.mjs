@@ -279,11 +279,16 @@ async function readModule(root, engineVersion) {
       const names = new Set();
       relative.workers = value.native.workers.map(worker => {
         requireObject(worker, `${label}.workers`);
-        rejectUnknownKeys(worker, new Set(["name", "capacity", "maxInputBytes", "maxOutputBytes"]), `${label}.workers`);
+        rejectUnknownKeys(worker, new Set(["name", "capacity", "maxInputBytes", "maxOutputBytes", "maxInflightBytes", "maxPendingDeliveries"]), `${label}.workers`);
         if (typeof worker.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(worker.name) || names.has(worker.name)) throw new Error(`${label}: invalid or duplicate worker name`);
         names.add(worker.name);
         for (const [key, max] of [["capacity", 1024], ["maxInputBytes", 16 * 1024 * 1024], ["maxOutputBytes", 16 * 1024 * 1024]]) {
           if (!Number.isSafeInteger(worker[key]) || worker[key] < 1 || worker[key] > max) throw new Error(`${label}: invalid worker ${key}`);
+        }
+        for (const [key, max] of [["maxInflightBytes", 64 * 1024 * 1024], ["maxPendingDeliveries", 16_384]]) {
+          if (worker[key] !== undefined && (!Number.isSafeInteger(worker[key]) || worker[key] < 1 || worker[key] > max)) {
+            throw new Error(`${label}: invalid worker ${key}`);
+          }
         }
         return { ...worker };
       });

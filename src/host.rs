@@ -568,11 +568,15 @@ fn create_runtime_with_workers(
         crate::native_worker::native_workers::init(),
     ];
     extensions.extend(crate::module_native::extensions());
-    let workers = crate::native_worker::Registry::new(if workers {
-        crate::module_native::workers()
+    let workers = if workers {
+        crate::native_worker::Registry::new_with_binary(
+            crate::module_native::workers(),
+            crate::module_native::binary_workers(),
+            crate::native_worker::ProcessBudgetConfig::default(),
+        )?
     } else {
-        vec![]
-    })?;
+        crate::native_worker::Registry::new(vec![])?
+    };
     let mut runtime = JsRuntime::new(RuntimeOptions {
         extensions,
         inspector,
