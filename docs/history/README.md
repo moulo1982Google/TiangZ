@@ -2,6 +2,13 @@
 
 本目录保存已结束阶段的设计草稿、验收记录与阶段计划，仅作历史溯源参考；其中关于“一 Service 一 V8”或早期版本的描述不代表当前架构。现行架构、规范与命令以 [docs/README.md](../README.md)、[CHANGELOG.md](../../CHANGELOG.md) 与 [AGENTS.md](../../AGENTS.md) 为准。
 
+## AI 编年上下文与业务开发日志（截至 2026-12-11）
+
+以下两份归档完整保留了原 `docs/ai/project-context.md` 与 `docs/ai/business-development-manual.md` 的编年演进原文（仅顶部增加 1 行归档头并修正同级相对链接，正文零删减）；日常协作请优先阅读精简后的现行文档 [AI 项目上下文](../ai/project-context.md) 与 [AI 业务开发手册](../ai/business-development-manual.md)。
+
+- [AI 项目上下文完整编年归档](ai-context-log.md)
+- [AI 业务开发手册完整编年归档](ai-business-manual-log.md)
+
 ## 早期阶段计划与验收（Phase 1 / Phase 2）
 
 - [Phase 1.9 验收说明](phase1_9_acceptance.md)
