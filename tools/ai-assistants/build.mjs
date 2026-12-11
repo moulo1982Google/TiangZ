@@ -8,7 +8,9 @@ const args = process.argv.slice(2);
 if (args.some(a => !['--check', '--workspace'].includes(a))) throw Error('Usage: node tools/ai-assistants/build.mjs [--check] [--workspace]');
 const check = args.includes('--check');
 const output = path.join(engine, 'dist/ai-assistants');
-const skill = fs.readFileSync(path.join(source, 'skill/SKILL.md'), 'utf8');
+const skill = fs
+  .readFileSync(path.join(source, 'skill/SKILL.md'), 'utf8')
+  .replaceAll('(../../../docs/ai/skill-development-contract.md)', '(references/development-contract.md)');
 const contract = fs.readFileSync(path.join(engine, 'docs/ai/skill-development-contract.md'), 'utf8');
 // 随包参考不保留失效的仓库相对链接；明确告诉读者在当前检出中查找。
 const reference = contract.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, target) => {

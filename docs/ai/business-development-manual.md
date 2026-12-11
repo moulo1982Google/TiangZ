@@ -1,5 +1,24 @@
 # 2026-09-16：先选业务工程，再写模块
 
+## 2026-12-11：v0.8 运行时演进开发约束
+
+面向业务开发与框架维护的 v0.8 强制约束（同步自[AI 项目上下文](project-context.md#2026-12-11v08-运行时演进契约摘要)）：
+
+1. **跨机资源租约信封（`ResourceLease = 29995`）与错误码（`1018` / `1019`）**：
+   - 业务 `.proto` 不得占用 `29995`（v1 固定头 28B + 4 段 UTF-8 身份字段 + 内嵌帧，与 `Trace = 29996` 最多叠放 2 层，禁止重复嵌套 `ResourceLease`）；跨进程异步恢复后或产生副作用前必须调用 `requireResourceLease` 二次核验，拒绝时返回 `SystemErrCode.ResourceLeaseFenceRejected (1018)`。
+   - 目标节点/Gate 缺失 `resourceLeaseFenceV1` 时必须以 `SystemErrCode.CapabilityUnsupported (1019)` 拒绝，禁止静默降级；`EntrySceneOptions.runtimeCapabilities` 仅在构造期声明，运行期只读不可改。
+   - `ResourceEpochFenceTable` 禁止按 TTL 淘汰下界（增长上界 = Scene 生命期内受保护不同资源数）；backup/restore 触发 `AdvanceAuthorityEra` 时会自动清理被支配的旧 `authorityEra < newAuthorityEra` 项，彻底退役资源可显式调用 `ForgetFloor(key)`。
+   - Gate 调用 `installGateLeaseFloor` 返回 `ready: true` 表示 TS 侧出站队列已清洗阻断，但已交给 Rust `ConnectionWriter`/`OutboundSpills` 的至多一批残留仍需客户端按代次丢弃兜底；已提交业务事实须携带 `committedFactEventId`（16384 上限 FIFO 去重）以在同 era 接管期间不被拦截。
+2. **外部线协议编解码器（`externalWireCodec`）**：
+   - 仅作为外部 Scene listener 的冷配置生效，内置 `tiangz-v1`、`external-envelope-v1`、`custom-tcp-frame-v1`、`session-stateful-v1` 四种受信任实现；严禁在 `audience=inner` 上配置非默认实现，自定义增量 TCP 分帧（`custom-tcp-frame-v1`）必须显式配置 `audience=outer` 且 `protocol=tcp`。修改后必须重启 Process；四端 SDK 默认沿用 `tiangz-v1`，启用自定义 codec 须同步客户端线格式实现（参考 `tests/unit/external_wire_codec_client_roundtrip.test.ts` 与[传输协议参考](../reference/transport-backend.md#端点级外部线协议编解码器externalwirecodec)）。
+3. **Native Worker v2 二进制入口、三态撤单与预算**：
+   - 新模块重计算优先使用二进制 v2 入口（`op_native_worker_{submit,await,cancel,release}_binary`，12B LE 帧头 / 22B 黄金向量），旧字符串 `op_native_worker_call` 保持兼容。
+   - `cancel_binary` 返回三态 `CancelAck`：`Removed`（`"removed"`，`Queued` 立即摘链、释放槽位与输入预算、零执行）、`Requested`（`"requested"`，`Running` 协作标志，计算需在安全检查点轮询 `WorkerContext::is_cancelled()`）或 `TooLate`（`"tooLate"`）；`drain` 不可逆且作用于整个 Process 内共用该 Worker 的全部 Scene；输出计算前预留 `max_output_bytes` 并在完成后 `shrink_to` 退还差额，`GuardedBinaryDelivery`/`GuardedTextDelivery` 在 V8 `ToV8` 交付时按原 `worker_idx` 精准释放，`PendingWorkBreakdown` + `UndeliveredToken` 无重叠计量在途工作（详见[Native Worker 设计](../design/native-workers.md#v08-二进制-v2-abi三态撤单与两级-raii-预算)）。
+4. **`V8ThreadToken` 与异步回写守卫**：
+   - 所有访问 V8 线程局部实体存储的 Rust 同步 op 必须通过 `tiangz_transport::v8_thread_token::with_v8_op_token` 取得 `!Send + !Sync` 的 `V8ThreadToken<'op>` 并经 `V8ThreadLocalCell<T>` 访问，禁止在 Worker 线程绕过凭证直读 TLS；异步 Worker 结果回到 V8 线程写回前必须经 `EntityWritebackGuard` 核对句柄代次与业务版本；隔离预检 isolate 不得与主 isolate 在同线程重叠（详见[Rust 权威实体数据](../design/native-entity-storage.md#v8-线程所有权与-v8threadtokenv08)）。
+5. **`TimerSystem.Cancel` 物理摘除顺序与 `InFlightCount`**：
+   - `TimerSystem.Cancel` 先从活动表与最小堆物理摘除并清空 `callback`/`onCancelled` 引用，再执行 `onCancelled`；`__update` 冻结到期集合并核对身份；`InFlightCount` 跟踪已触发回调与取消通知直到真实完成，`OnDestroy` 清理表与堆但不触发 `onCancelled`。业务仍严禁 `await sleep/TimerSystem.WaitAsync`。
+
 ## 2026-12-04：v0.7.12 异常边界、FFI 与静态门禁开发约束
 
 面向后续引擎维护、模块开发与审阅的高复用规则（同步自[AI 项目上下文](project-context.md#2026-12-04v0712-运行时异常隔离ffi-边界与静态门禁加固)）：
@@ -798,7 +817,7 @@ Windows 首次 Rust 构建还暴露两项环境问题：Cargo 缓存与 target �
 
 业务配置负值通过现有gameConfig.validator由冻结Model验证，不必新增Core接口。客户端未知结果必须扣游戏响应；若扣DB ACK会让服务器仍在途，成功回滚的前提不成立。暂停/超时证据从真实pauseStart开始；错过自然任务/分钟边界记not-effective，不能修改存档或机器时钟凑命中。
 
-复测在Examples/packages/slg执行npm run test:acceptance -- build-hotfix、npm run test:acceptance-tools及npm run check；前者只构建隔离候选，后两者不启动故障服务。smoke30运行仍需隔离故障验收授权。构建/纯工具检查不能替代真实PG/Redis、回滚重启和30分钟结果；完整覆盖缺项见[SLG验收文档](../../../TiangZ-Examples/packages/slg/docs/authoritative-read-acceptance.md)。
+复测在Examples/packages/slg执行npm run test:acceptance -- build-hotfix、npm run test:acceptance-tools及npm run check；前者只构建隔离候选，后两者不启动故障服务。smoke30运行仍需隔离故障验收授权。构建/纯工具检查不能替代真实PG/Redis、回滚重启和30分钟结果；完整覆盖缺项见[SLG验收文档](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/authoritative-read-acceptance.md)。
 
 
 ### SLG驻留、前台恢复与模块边界（2026-09-17）
@@ -807,17 +826,17 @@ Windows 首次 Rust 构建还暴露两项环境问题：Cargo 缓存与 target �
 
 提交确认后才发布内存。并行化后只发布受影响记录，玩家单记录提交不能拿旧世界快照覆盖别的玩家刚确认的地图；世界事务未知时保留地图协调权，无关玩家操作可独立执行。独立操作回执和可覆盖状态/战报分开；当前SLG只保存最新回执，不承诺任意历史事件补发。
 
-本轮两次构建失败：Model引入声明根之外的JSON触发边界检查；领域字段timers与Component私有字段冲突。正确做法是将稳定配置放入modelRoots并使用playerTimers等领域字段，禁止放宽引擎检查。fake基类单测可能漏掉这些问题，必须再跑模块check/build。复测命令、29条测试与无数据库WebSocket验证、未验收边界见[SLG驻留说明](../../../TiangZ-Examples/packages/slg/docs/player-residency-and-foreground.md)。以下旧记录中的SLG逐请求Load属于改造前基线。
+本轮两次构建失败：Model引入声明根之外的JSON触发边界检查；领域字段timers与Component私有字段冲突。正确做法是将稳定配置放入modelRoots并使用playerTimers等领域字段，禁止放宽引擎检查。fake基类单测可能漏掉这些问题，必须再跑模块check/build。复测命令、29条测试与无数据库WebSocket验证、未验收边界见[SLG驻留说明](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/player-residency-and-foreground.md)。以下旧记录中的SLG逐请求Load属于改造前基线。
 
-离线恢复正确性：保活原Actor复用不重读角色快照；MMORPG最终下线必须等待同步SaveMulti确认后才删除Location和角色索引。DBProxy的authoritativeReadNamespaces是部署级精确匹配，混合批次整批单语句读PG，不等于所有Load默认强一致，也不会等待Enqueue队列。PG错误不可转换为None或退回旧缓存。所有failover节点须一致启用；旧二进制拒绝新配置。SLG当前Demo持久模式逐请求Load，不能假定其已有保活内存Actor。实现、失败类型修正及复测见[权威恢复读取](../../../TiangZ-DBProxy/docs/authoritative-recovery-reads.md)。
+离线恢复正确性：保活原Actor复用不重读角色快照；MMORPG最终下线必须等待同步SaveMulti确认后才删除Location和角色索引。DBProxy的authoritativeReadNamespaces是部署级精确匹配，混合批次整批单语句读PG，不等于所有Load默认强一致，也不会等待Enqueue队列。PG错误不可转换为None或退回旧缓存。所有failover节点须一致启用；旧二进制拒绝新配置。SLG当前Demo持久模式逐请求Load，不能假定其已有保活内存Actor。实现、失败类型修正及复测见[权威恢复读取](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/authoritative-recovery-reads.md)。
 
-数据库容量必须绑定配置与负载：先测低并发到饱和点，结合吞吐/尾延迟选工作区间并给后台任务留余量，不以过载尾延迟比较数据库。登录到达量、角色在途数、PG活动连接和连接上限分别记录；多个DBProxy实例的预算必须求和。操作方法、工具编译失败教训及完整登录验收边界见[登录容量测量](../../../TiangZ-DBProxy/docs/login-capacity-method.md)。现有map_probe_load在登录准备后才开始统计，禁止把它的业务RPC耗时写成登录耗时。
+数据库容量必须绑定配置与负载：先测低并发到饱和点，结合吞吐/尾延迟选工作区间并给后台任务留余量，不以过载尾延迟比较数据库。登录到达量、角色在途数、PG活动连接和连接上限分别记录；多个DBProxy实例的预算必须求和。操作方法、工具编译失败教训及完整登录验收边界见[登录容量测量](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/login-capacity-method.md)。现有map_probe_load在登录准备后才开始统计，禁止把它的业务RPC耗时写成登录耗时。
 
-登录性能测量：先验证保活角色复用Server内存，按角色快照load计数区分冷加载，不把所有重新登录计入Redis/PG压力。[首轮测量](../../../TiangZ-DBProxy/docs/login-storage-comparison-20260917.md)仅覆盖存储阶段。PG初始化超时是环境准备失败，不能计入查询延迟；小表Seq Scan诊断不能直接外推为生产查询计划。禁止用内存查表微基准冒充完整重连耗时。
+登录性能测量：先验证保活角色复用Server内存，按角色快照load计数区分冷加载，不把所有重新登录计入Redis/PG压力。[首轮测量](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/login-storage-comparison-20260917.md)仅覆盖存储阶段。PG初始化超时是环境准备失败，不能计入查询延迟；小表Seq Scan诊断不能直接外推为生产查询计划。禁止用内存查表微基准冒充完整重连耗时。
 
-最新实证：[缓存写超时旧读复现](../../../TiangZ-DBProxy/docs/old-cache-reproduction-20260917.md)。16/16复现，PG均已保存新版本；根因路径是缓存同步best-effort与无版本校验命中组合。缩短repair周期、延长超时或本机dirty标记不能保证跨节点正确；PG提交后不得把缓存失败解释成确定未提交。复测命令、停止状态和未覆盖项见报告。
+最新实证：[缓存写超时旧读复现](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/old-cache-reproduction-20260917.md)。16/16复现，PG均已保存新版本；根因路径是缓存同步best-effort与无版本校验命中组合。缩短repair周期、延长超时或本机dirty标记不能保证跨节点正确；PG提交后不得把缓存失败解释成确定未提交。复测命令、停止状态和未覆盖项见报告。
 
-七日旧读与复测：见[分析基线](external-7d-analysis-baseline-20260917.md)和[三组复测清单](../../../TiangZ-Examples/tools/chaos/retest-7d-findings.md)。已确认缓存写超时后仍ACK、读命中旧缓存的风险路径；尚未完成受控实跑和服务修复。DBProxy最终客户端状态检查与运行期一致性必须分开报告；工具不得因最终恢复清零旧读。Relay最终读取应分页，并保留脱敏退出诊断；不能用分段成功替代完整核验。复测命令和当前未验证边界以清单为准。
+七日旧读与复测：见[分析基线](external-7d-analysis-baseline-20260917.md)和[三组复测清单](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/tools/chaos/retest-7d-findings.md)。已确认缓存写超时后仍ACK、读命中旧缓存的风险路径；尚未完成受控实跑和服务修复。DBProxy最终客户端状态检查与运行期一致性必须分开报告；工具不得因最终恢复清零旧读。Relay最终读取应分页，并保留脱敏退出诊断；不能用分段成功替代完整核验。复测命令和当前未验证边界以清单为准。
 
 ### SLG隔离恢复夹具：PG健康检查过早
 
@@ -825,7 +844,7 @@ Windows 首次 Rust 构建还暴露两项环境问题：Cargo 缓存与 target �
 
 同轮第二个夹具问题：显式runtime-root只复制dist而遗漏configs，宿主正确拒绝（run-FygS2j）。修正夹具目录布局，不绕过宿主检查；清理代理必须在独立finally路径执行，不能因游戏已退出而跳过监听关闭。
 
-2026-09-17：首次新建环境DBProxy报PG ConnectionRefused，目录 Examples/packages/slg/temp/recovery/run-0zuOOr。原因是pg_isready默认检查Unix socket，误将initdb临时服务视作最终TCP就绪；改为 `pg_isready -h 127.0.0.1`，不能仅加固定睡眠或放宽失败判定。脚本语法检查也必须先于容器创建。经授权在SLG包执行 `npm run test:recovery -- run --confirm isolated-slg-crash-test` 复测，逐项SQL对账与report判断，见[隔离范围与步骤](../../../TiangZ-Examples/packages/slg/docs/recovery-test.md)。该组不替代DBProxy故障、热更或长稳。
+2026-09-17：首次新建环境DBProxy报PG ConnectionRefused，目录 Examples/packages/slg/temp/recovery/run-0zuOOr。原因是pg_isready默认检查Unix socket，误将initdb临时服务视作最终TCP就绪；改为 `pg_isready -h 127.0.0.1`，不能仅加固定睡眠或放宽失败判定。脚本语法检查也必须先于容器创建。经授权在SLG包执行 `npm run test:recovery -- run --confirm isolated-slg-crash-test` 复测，逐项SQL对账与report判断，见[隔离范围与步骤](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/recovery-test.md)。该组不替代DBProxy故障、热更或长稳。
 
 开发前按 [AI 技能开发约束](skill-development-contract.md) 检查适用规则；它是技能与项目文档的路由入口，不代替确定性插件检查或本文的失败案例。具体玩法数值和 Demo 简化不能变成通用框架规则。
 
@@ -833,9 +852,9 @@ Windows 首次 Rust 构建还暴露两项环境问题：Cargo 缓存与 target �
 
 ### 2026-09-17：宿主桥存在不等于数据库已配置
 
-SLG 首次玩法 smoke（临时目录 tiangz-slg-smoke-Lipipu）报 `DBProxy is not configured for this Process`：夹具刻意删除数据库配置，但业务把 IsHostDbProxyAvailable 当成持久模式开关。该能力只代表桥已安装，不承诺配置或连通性。正确做法是读取进程 persistence.dbProxy 决定是否使用持久存储；有配置时存储失败必须暴露，禁止 catch 后悄悄改用内存或创建初始资产。修复后在 Examples/packages/slg 依次执行 `npm.cmd run test:gameplay`、`npm.cmd run build`、`npm.cmd run smoke`：15 条规则/假存储契约测试和内存模式真实 RPC 通过。假存储与内存 smoke 不代表真实数据库强杀恢复已验收，完整范围和接续入口见[基础玩法说明](../../../TiangZ-Examples/packages/slg/docs/gameplay-demo.md)。
+SLG 首次玩法 smoke（临时目录 tiangz-slg-smoke-Lipipu）报 `DBProxy is not configured for this Process`：夹具刻意删除数据库配置，但业务把 IsHostDbProxyAvailable 当成持久模式开关。该能力只代表桥已安装，不承诺配置或连通性。正确做法是读取进程 persistence.dbProxy 决定是否使用持久存储；有配置时存储失败必须暴露，禁止 catch 后悄悄改用内存或创建初始资产。修复后在 Examples/packages/slg 依次执行 `npm.cmd run test:gameplay`、`npm.cmd run build`、`npm.cmd run smoke`：15 条规则/假存储契约测试和内存模式真实 RPC 通过。假存储与内存 smoke 不代表真实数据库强杀恢复已验收，完整范围和接续入口见[基础玩法说明](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/gameplay-demo.md)。
 
-三类可靠性测试的统一代码入口已整理到同级Examples：`npm run reliability`只读计划，`build/check/run --suite hotfix|dbproxy|game|all`分别负责构建、制品检查和显式演练。先读[操作与隔离说明](../../../TiangZ-Examples/tools/chaos/README.md)。修复迁移遗留的旧宿主/SDK路径、审计目录和未覆盖全部故障仍可能通过的问题；新增Gate及整组进程强杀。用户要求本轮整理后暂停，当前只做静态/纯工具验证，正式联合测试等指令。不要直接运行legacy入口，也不要把game组“故障阶段不停DB”误解为prepare不清理演练存储。
+三类可靠性测试的统一代码入口已整理到同级Examples：`npm run reliability`只读计划，`build/check/run --suite hotfix|dbproxy|game|all`分别负责构建、制品检查和显式演练。先读[操作与隔离说明](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/tools/chaos/README.md)。修复迁移遗留的旧宿主/SDK路径、审计目录和未覆盖全部故障仍可能通过的问题；新增Gate及整组进程强杀。用户要求本轮整理后暂停，当前只做静态/纯工具验证，正式联合测试等指令。不要直接运行legacy入口，也不要把game组“故障阶段不停DB”误解为prepare不清理演练存储。
 
 本节是换机或AI上下文丢失后的续接入口。以后遇到可复用的失败，必须同轮记录到本手册或链接的专题文档，并在`project-context.md`补充入口；不能只在聊天中解释。每项写清**现象 → 根因/分类 → 正确做法 → 禁止绕过 → 复测命令 → 证据与未验证边界**。未确定根因时标注待证，不把猜测变成规则。临时报告通常不随Git迁移，长期结论、命令和关键证据摘要必须保存在版本化Markdown中。
 
@@ -927,7 +946,7 @@ SLG 首次玩法 smoke（临时目录 tiangz-slg-smoke-Lipipu）报 `DBProxy is 
 
 游戏测试归 Examples：npm test、test:native、test:runtime、verify:server-assets。test:runtime 用随机本地端口和内存数据验证真实登录/进图/退出；不操作现有服务和数据库。主工程 verify:quick 只检查框架，test:unit:coverage 使用框架与游戏联合场景保持原门槛。旧固定拓扑验收归档为 legacy，不作为日常命令。
 
-下文旧 Starter 操作和路径用于历史业务背景；具体执行入口以 [当前命令](../reference/commands.md) 与 [模块说明](../../../TiangZ-Examples/modules/mmorpg/README.md) 为准。
+下文旧 Starter 操作和路径用于历史业务背景；具体执行入口以 [当前命令](../reference/commands.md) 与 [模块说明](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/README.md) 为准。
 
 ---
 
@@ -2159,7 +2178,7 @@ export class G2C_ItemChangedHandler implements ClientMessageHandler<
 
 ## 验证矩阵
 
-`0.3.10`框架稳定化和`0.4.0` Phase 4.0空间契约已经完成，当前版本为 `0.6.3`（2026-09-28 发布），直接进入模块化开发预发布线，尚未完成 0.6 正式发布验收。升级宿主先逐个检查模块版本范围；旧 `<0.5.0` 上限必须经消费方验证后迁移，不自动放宽其他游戏声明。随后重新生成、完整构建并重启。Model/Hotfix双Bundle、`@systemFor`、兼容指纹、Watcher Reload、Rust有界投递屏障、超时拒绝、事务回滚、Prometheus指标、3000玩家1Hz Reload A/B、8秒慢RPC屏障、Timer跨generation和100代资源长稳均已完成。热更按整个Process原子提交Hotfix behavior，现有Entity/Component和Rust handle不重建。Model绝对不能热更；字段、构造、继承、公开System签名、协议、空间模式或Native schema变化必须完整部署并重启Process，不存在字段migration旁路。完整约束见[热更设计](../design/typescript-hot-reload.md)。
+`0.3.10`框架稳定化和`0.4.0` Phase 4.0空间契约已经完成（历史节点：截至 2026-09-28 曾处于 `0.6.3` 模块化预发布线；现行正式版本基线见 [AGENTS.md](../../AGENTS.md) 与 [package.json](../../package.json)）。升级宿主先逐个检查模块版本范围；旧 `<0.5.0` 上限必须经消费方验证后迁移，不自动放宽其他游戏声明。随后重新生成、完整构建并重启。Model/Hotfix双Bundle、`@systemFor`、兼容指纹、Watcher Reload、Rust有界投递屏障、超时拒绝、事务回滚、Prometheus指标、3000玩家1Hz Reload A/B、8秒慢RPC屏障、Timer跨generation和100代资源长稳均已完成。热更按整个Process原子提交Hotfix behavior，现有Entity/Component和Rust handle不重建。Model绝对不能热更；字段、构造、继承、公开System签名、协议、空间模式或Native schema变化必须完整部署并重启Process，不存在字段migration旁路。完整约束见[热更设计](../design/typescript-hot-reload.md)。
 
 本地只修改Hotfix行为时，可运行`npm run dev -- configs/local/cluster/StartMachine.json`后直接保存TS文件；开发宿主会自动生成注册入口、类型检查、构建不可变候选并Reload。需要在VS Code断点调试中持续Reload时使用`npm run dev:debug`：初始和后续候选都带内联sourcemap，Process/V8/Inspector连接不重启，新脚本会重新绑定TS断点。若V8正停在断点必须先Resume；当前栈继续旧代码，后续调用才使用新generation。构建失败时旧generation继续运行。这个便利入口不适用于Model字段、Core、Proto或`.native`变化，也不用于正式部署。Developer Tools把Model长期状态中的显式`any`、可选字段、基本类型与`undefined`联合、跨基本类型联合、`delete`字段和`as any`写属性视为错误；请使用稳定默认值或明确的数据结构。对象`T | null`、判别联合、显式Map/Record和普通DTO仍可正常使用。
 

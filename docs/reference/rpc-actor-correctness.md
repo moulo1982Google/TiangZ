@@ -29,10 +29,22 @@
 
 ## 错误语义
 
-- RPC找不到Handler、解码失败或框架异常：记录系统错误，并用原`rpcId`返回对应Response，系统错误码小于10000。
+- RPC找不到Handler、解码失败或框架异常：记录系统错误，并用原`rpcId`返回对应Response，系统错误码小于10000（完整枚举见[配置与协议参考](config-and-protocol.md#系统错误码systemerrcode)）。
+- 跨机资源租约校验失败返回 `SystemErrCode.ResourceLeaseFenceRejected (1018)`；节点或 Gate 缺少 `resourceLeaseFenceV1` 能力时返回 `SystemErrCode.CapabilityUnsupported (1019)`，不得静默降级。
 - RPC业务拒绝：返回业务错误码，业务错误码从10000开始。
 - 单向Message失败：记录日志和指标，返回值始终为空，不生成通用`ErrorResponse`。
 - ActorLocation RPC路由失败：Gate使用请求descriptor生成错误Response；ActorLocation Message路由失败只记录错误。
+
+## 跨机资源租约栅栏、Gate 就绪屏障与只读能力声明
+
+- **`ResourceEpochFenceTable` 容量与清理边界**：每个 `EntryScene`、Gate 或目录组件各自拥有独立实例（禁止全局可变单例）。因下界单调性是防脑裂的正确性前提，不能按 TTL 盲目淘汰，内存增长上界等于该 Scene 生命期内曾受租约保护的不同 `(tenantId, resourceType, resourceId)` 资源总数（外加 `tenantEraFloors` 中的不同 `tenantId` 数）。
+  - 备份恢复触发 `AdvanceAuthorityEra(tenantId, newAuthorityEra)` 时，推进租户级 `authorityEra` 下界并同步删除 `floors` 中已被完全支配的旧代记录（`floor.authorityEra < newAuthorityEra`），返回清理数量且不改变任何判定结果。
+  - 资源生命周期彻底结束且确认不会再有同代竞争者时，可显式调用 `ForgetFloor(key)` 删除该资源的单条 `floors` 记录；该操作绝不削弱或回退 `tenantEraFloors`。
+- **Gate 就绪屏障（`installGateLeaseFloor` `ready: true` 语义）**：
+  - `installGateLeaseFloor(credential)` 原子安装新 `(authorityEra, epoch)` 下界，并立即清空 TS 侧 `#outboundReliable` 与 `#outboundLatest` 中该资源的旧代可覆盖下行（`purgeStaleOutboundForResource`），随后返回 `GateLeaseFloorReadyReceipt { ..., drainedStaleOutboundCount, ready: true }`；排空写出前 `drainOutbound()` 再次执行 `filterOutboundByLeaseFence` 复核。
+  - **边界说明**：`ready: true` 表示 TS 侧 Scene 出站队列已完成清洗并立即可用，后续旧代可覆盖下行不会再离开 Scene；但调用前已经移交给 Rust `ConnectionWriter` / `OutboundSpills` 的批次不会被撤回，底层写队列中最多可能残留一批已交接的旧代帧，由客户端按地图/资源代次去重或丢弃兜底。
+  - **已提交业务事实（`committedFactEventId`）**：通过 `sendClientFrameWithLease` / `sendClientFrameManyWithLease` 携带 `GateEgressLeaseTag.committedFactEventId` 的已提交持久事实在同 `authorityEra` 接管期间不被覆盖拦截（仍拒绝 `stale_authority_era` 与 `invalid_credential`），并由上限 `16384`（`EntryScene.MAX_DELIVERED_COMMITTED_FACT_IDS`）的 FIFO 去重集合保证有界去重投递。
+- **构造期只读能力声明（`EntrySceneOptions.runtimeCapabilities`）**：`EntryScene` 构造时通过只读 `EntrySceneOptions.runtimeCapabilities` 固定本节点能力集（缺省为 `["resourceLeaseFenceV1"]`），运行期不可修改（仅暴露只读 `getRuntimeCapabilities()` 与 `hasRuntimeCapability(capability)`），避免业务模块在运行中关闭租约栅栏能力。
 
 ## 验证
 

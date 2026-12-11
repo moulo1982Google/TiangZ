@@ -6,7 +6,7 @@ Runtime 每 5 秒输出一次进程和 Scene 指标。Scene 快照也只在这�
 
 这是用于本机调试和拆分 Process 部署的最小监控栈。每个 TiangZ Process 独立暴露 `/metrics`，Prometheus 负责抓取全部实际运行的 Process；Alloy采集JSON文件日志写入Loki；Process通过OTLP HTTP把采样Span写入Tempo；Grafana统一查询三类信号。不要在业务层新增 Observer Scene 来转发指标；它会引入单点、额外队列和错误的指标归属。
 
-Linux外网测试使用独立的`tools/observability/production`部署包：在本机栈基础上增加Alertmanager、Node Exporter、PostgreSQL Exporter和Redis Exporter；抓取10个TiangZ Process与两个DBProxy；Prometheus、Loki和Tempo保留14天，覆盖七日演练及其复盘窗口；所有管理端口只绑定宿主机回环，Grafana通过现有Nginx HTTPS的`/grafana/`开放认证入口。具体密钥与部署步骤见[生产测试观测栈](../../tools/observability/production/README.md)。
+Linux外网测试使用独立的`tools/observability/production`部署包（位于 `TiangZ-Examples`）：在本机栈基础上增加Alertmanager、Node Exporter、PostgreSQL Exporter和Redis Exporter；抓取10个TiangZ Process与两个DBProxy；Prometheus、Loki和Tempo保留14天，覆盖七日演练及其复盘窗口；所有管理端口只绑定宿主机回环，Grafana通过现有Nginx HTTPS的`/grafana/`开放认证入口。具体密钥与部署步骤见[生产测试观测栈](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/tools/observability/production/README.md)。
 
 ### 启动
 

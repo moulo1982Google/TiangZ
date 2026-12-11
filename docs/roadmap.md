@@ -18,7 +18,7 @@
 
 **问题。** 外置模块走 `.native` → `codegen:module-native` 的链路目前只能生成同步 op（`#[op2(fast)]`）。TS handler 虽然是异步的，但调用同步 op 时计算直接在进程唯一的 V8 线程上执行，`await` 不会让出线程；计算期间同一进程的其他 handler、Timer、Scene 消息全部等待。引擎自身已有异步 op（DBProxy 的 `op_host_dbproxy_*` 为 `async fn`，工作在 Tokio 上执行、TS 得到 Promise），但模块无法声明同类 op。
 
-**实测证据。** 与引擎同版本 deno_core 0.411 / V8 150.4、单线程 Tokio 驱动的实验宿主中，同一份 Rust 战斗计算：同步 op 让同进程其他工作在每场战斗期间停顿约 30 ms，接近满载时 50～66 ms，100 场同时到达时 V8 停住约 1.2 s；异步 op 把计算放到单独的计算线程后，其他工作延迟在任何负载下都保持空载基线（约 3 ms），战斗延迟不变或略低，吞吐相同。现状的 JS 战斗同样同步占用 V8，100 场突发停住约 100 ms。详见 [苟道三国战斗性能分析 7.4 节](../../GouDaoSanGuo_Server/GouDaoSanGuo/docs/rust-battle-performance-analysis.md) 与其 `tools/battle-op-bench` 实验工具。
+**实测证据。** 与引擎同版本 deno_core 0.411 / V8 150.4、单线程 Tokio 驱动的实验宿主中，同一份 Rust 战斗计算：同步 op 让同进程其他工作在每场战斗期间停顿约 30 ms，接近满载时 50～66 ms，100 场同时到达时 V8 停住约 1.2 s；异步 op 把计算放到单独的计算线程后，其他工作延迟在任何负载下都保持空载基线（约 3 ms），战斗延迟不变或略低，吞吐相同。现状的 JS 战斗同样同步占用 V8，100 场突发停住约 100 ms。详见苟道三国战斗性能分析 7.4 节（外部实验仓 `docs/rust-battle-performance-analysis.md`）与其 `tools/battle-op-bench` 实验工具。
 
 **需要满足的边界。**
 
@@ -477,9 +477,9 @@ Machine -> Process(one V8, EntityRoot) -> EntryScene -> MapScene -> Unit -> Comp
 
 ### Phase 4.5：持久化基础
 
-状态：进行中。独立仓库`TiangZ-DBProxy v0.5.0`、运行时无关TypeScript SDK、TiangZ Rust Host Transport和五领域Player Repository已经接通，当前开发分支进一步用`LoadMultiSnapshot/SaveMultiSnapshot`各一次恢复或保存全部玩家领域。普通批量保存逐领域返回结果并保留部分成功revision，不冒充原子事务。任务奖励、拾取、UseItem、NPC商店与玩家交易按实际领域提交；多Endpoint故障切换、周期快照、静态MapHost有界重启、双Gate强杀接管以及Manager/动态MapHost双失后的安全地图回退已通过真实验收。动态副本临时现场恢复、跨机器租约和跨地域容灾仍未完成，不能因此宣称完整生产高可用。
+状态：历史阶段记录（截至 2026-09，独立仓库 `TiangZ-DBProxy` 处于 `v0.5.0`；现行基线见 [AGENTS.md](../AGENTS.md) 与 [Cargo.toml](../Cargo.toml)）。运行时无关TypeScript SDK、TiangZ Rust Host Transport和五领域Player Repository已经接通，当时开发分支进一步用`LoadMultiSnapshot/SaveMultiSnapshot`各一次恢复或保存全部玩家领域。普通批量保存逐领域返回结果并保留部分成功revision，不冒充原子事务。任务奖励、拾取、UseItem、NPC商店与玩家交易按实际领域提交；多Endpoint故障切换、周期快照、静态MapHost有界重启、双Gate强杀接管以及Manager/动态MapHost双失后的安全地图回退已通过真实验收。动态副本临时现场恢复、跨机器租约和跨地域容灾仍未完成，不能因此宣称完整生产高可用。
 
-- 已建立公开仓库 [TiangZ-DBProxy](https://github.com/moulo1982Google/TiangZ-DBProxy)，当前发布版本为`v0.5.0`，包含独立Rust workspace、`dbproxy-core/storage/protocol/client/server`、PostgreSQL快照/单记录事务与回执查询、Redis已提交快照缓存、Redis AOF持久普通快照积压、Rust客户端池、运行时无关TypeScript SDK、本地Compose、Apache-2.0许可和CI。它不依赖TiangZ，不认识Scene、Entity、Component、Buff、Hotfix或`.native`。
+- 已建立公开仓库 [TiangZ-DBProxy](https://github.com/moulo1982Google/TiangZ-DBProxy)，截至 2026-09 发布版本为`v0.5.0`（现行基线见 [AGENTS.md](../AGENTS.md) 与 [Cargo.toml](../Cargo.toml)），包含独立Rust workspace、`dbproxy-core/storage/protocol/client/server`、PostgreSQL快照/单记录事务与回执查询、Redis已提交快照缓存、Redis AOF持久普通快照积压、Rust客户端池、运行时无关TypeScript SDK、本地Compose、Apache-2.0许可和CI。它不依赖TiangZ，不认识Scene、Entity、Component、Buff、Hotfix或`.native`。
 - 首版服务协议使用版本化Protobuf、SHA-256协议指纹、内部共享令牌和默认8 MiB有界TCP帧，暴露`LoadSnapshot/SaveSnapshot/EnqueueSnapshot/ApplyTransaction`。客户端和服务端都按RecordKey使用多连接分片；超时连接不再复用，调用方通过原幂等ID重新连接重试。真实网络冒烟已经覆盖同步快照、Duplicate、Revision冲突、关键事务原结果和Redis backlog落PostgreSQL。
 - 当前适配器固定为PostgreSQL -> Redis：PostgreSQL提交成功后才更新缓存；快照使用`request_id`，关键事务使用`operation_id + expected_revision`并保存原始业务结果；Redis读取失败自动回源PostgreSQL，缓存失败可以用原ID重试修复。普通快照可按记录合并，Redis backlog用lease/ACK和过期回收支持DBProxy重启后的重新领取；批量读取按shard并行，批量普通保存逐记录提交，批量Enqueue使用一次Redis Lua接收。DBProxy独立HTTP端口已提供存活、就绪和Prometheus指标，本地Compose自动配置双实例Prometheus、Grafana Dashboard与基础告警；TiangZ Process指标同步暴露Endpoint连接尝试、请求失败和切换。Redis/PostgreSQL高可用与数据库内部指标由云厂商托管，不进入TiangZ或DBProxy自研范围；生产TLS、通知路由与长期指标存储仍在后续。
 - DBProxy服务层的第一版集群边界已经落地：TiangZ Rust客户端支持多个有序内网Endpoint并按RecordKey稳定选择，基础设施错误时保留原幂等ID切换；部署两个共享同一套云Redis/PostgreSQL的对等DBProxy实例；DBProxy v0.5.0提供跨记录全量CAS原子事务和可查询回执。仍需在TiangZ端完成连接前失败、请求中断、数据库已提交但响应丢失、Backlog lease接管、实例恢复和全部Endpoint不可用的故障切换验收。DBProxy实例之间不做Leader选举、状态同步或内部RPC。

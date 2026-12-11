@@ -72,14 +72,16 @@ npm run perf:map-capacity -- `
   --rounds 1
 ```
 
-单次结果会受到后台进程、CPU 调度、温度和构建状态影响。容量判断应使用相同机器、相同提交、相同参数进行多轮测试，并关注趋势而非孤立数字。完整参数和验收语义见[单 MapHost AOI 容量测试说明](perf/map_capacity/README.md)。
+单次结果会受到后台进程、CPU 调度、温度和构建状态影响。容量判断应使用相同机器、相同提交、相同参数进行多轮测试，并关注趋势而非孤立数字。完整参数和验收语义见[单 MapHost AOI 容量测试说明（历史归档提交）](https://github.com/moulo1982Google/TiangZ/blob/a1fc3b2d9fb1fd7d4f0fdd04124867d2e0329d6f/perf/map_capacity/README.md)。
 
 ## 原始报告
 
-- [当前 3500 人正式报告](perf/results/map_capacity_20260821_131109.md)
-- [当前 500 人低负载报告](perf/results/map_capacity_20260821_130910.md)
-- [3500 人优化前对照报告](perf/results/map_capacity_20260821_122259.md)
-- [最新容量报告入口](perf/results/map_capacity_latest.md)
+以下三份带时间戳的明细报告为本地压测产物（由 `.gitignore` 的 `/perf/results/*_20*.md` 规则忽略，未随 Git 提交），其汇总结论已记入历史最新报告入口：
+
+- `perf/results/map_capacity_20260821_131109.md`（当前 3500 人正式报告，本地未入库）
+- `perf/results/map_capacity_20260821_130910.md`（当前 500 人低负载报告，本地未入库）
+- `perf/results/map_capacity_20260821_122259.md`（3500 人优化前对照报告，本地未入库）
+- [历史最新容量报告入口（归档提交）](https://github.com/moulo1982Google/TiangZ/blob/a1fc3b2d9fb1fd7d4f0fdd04124867d2e0329d6f/perf/results/map_capacity_latest.md)
 
 ## 结果边界
 

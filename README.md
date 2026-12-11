@@ -67,7 +67,7 @@ npm run test:runtime
 
 最后一条会启动隔离的临时进程，验证真实注册、登录、进图和退出链路，不连接现有数据库。日常启动使用 server:start；客户端 SDK 通过 codegen:sdk、sdk:sync 显式生成和分发。
 
-示例入口见[TiangZ-Examples](../TiangZ-Examples/README.md)，拆分边界与迁移说明见[示例拆分](docs/design/example-extraction.md)。旧内置宿主的性能/故障脚本作为历史资料迁出，不再列为引擎 npm 入口；不能将历史性能结果当作本次拆分后的容量验收。
+示例入口见[TiangZ-Examples](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/README.md)，拆分边界与迁移说明见[示例拆分](docs/design/example-extraction.md)。旧内置宿主的性能/故障脚本作为历史资料迁出，不再列为引擎 npm 入口；不能将历史性能结果当作本次拆分后的容量验收。
 
 ## 模块开发规则
 
@@ -99,6 +99,6 @@ npm run test:game-project-dev
 - [业务开发手册](docs/ai/business-development-manual.md)
 - [版本记录](CHANGELOG.md)
 - [历史性能基线](PERFORMANCE.md)
-- [TiangZ-DBProxy](../TiangZ-DBProxy/README.md)：独立通用持久化服务，不识别游戏规则
+- [TiangZ-DBProxy](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/README.md)：独立通用持久化服务，不识别游戏规则
 
 架构借鉴 ET 的 Scene/Actor/Entity/Component 模型与 Skynet 的消息隔离思想。采用 Apache-2.0 许可。

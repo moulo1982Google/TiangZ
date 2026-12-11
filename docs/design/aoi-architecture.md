@@ -416,11 +416,11 @@ const map = unit.DomainScene().GetComponent(MapComponent);
 
 Demo中的参考位置：
 
-- [`MapComponent.Broadcast/Audience`](../../app/model/mmorpg/map/MapComponent.ts)：业务广播和AOI受众的公开入口。
-- [`MapAoiComponent.ObserversOf/VisibleSubjectsOf`](../../app/model/mmorpg/map/MapAoiComponent.ts)：两个明确方向的Audience工厂。
-- [`C2M_UseItemHandler`](../../app/hotfix/mmorpg/mapHost/handlers/C2M_UseItemHandler.ts)：Handler只把协议值交给ItemComponent。
-- [`ItemComponent.UseItemTransactional`](../../app/hotfix/mmorpg/item/ItemComponentSystem.ts)：事务确认后发布只通知自己的立即道具事件。
-- [`MapComponent.PublishItemChanged`](../../app/model/mmorpg/map/MapComponent.ts)：现有“只通知自己、不可覆盖”的完整Demo。
+- [`MapComponent.Broadcast/Audience`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/model/map/MapComponent.ts)：业务广播和AOI受众的公开入口。
+- [`MapAoiComponent.ObserversOf/VisibleSubjectsOf`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/model/map/MapAoiComponent.ts)：两个明确方向的Audience工厂。
+- [`C2M_UseItemHandler`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/hotfix/mapHost/handlers/C2M_UseItemHandler.ts)：Handler只把协议值交给ItemComponent。
+- [`ItemComponent.UseItemTransactional`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/hotfix/item/ItemComponentSystem.ts)：事务确认后发布只通知自己的立即道具事件。
+- [`MapComponent.PublishItemChanged`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/model/map/MapComponent.ts)：现有“只通知自己、不可覆盖”的完整Demo。
 
 业务不要从Handler直接导入`NativeData`或`NativeOps`。这些入口属于Map框架层，不是“更快的业务API”。
 
@@ -554,7 +554,7 @@ await map.PublishVisibilityChanges(changes);
 
 ### 道具变化：不使用AOI的现有Demo
 
-[`C2M_UseItemHandler`](../../app/hotfix/mmorpg/mapHost/handlers/C2M_UseItemHandler.ts)当前链路是：
+[`C2M_UseItemHandler`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/hotfix/mapHost/handlers/C2M_UseItemHandler.ts)当前链路是：
 
 ```text
 C2M_UseItemHandler.Handle
@@ -578,11 +578,11 @@ return unit.GetComponent(ItemComponent).UseItemTransactional(
 
 ### 移动：业务不要手工广播
 
-[`C2M_MoveHandler`](../../app/hotfix/mmorpg/mapHost/handlers/C2M_MoveHandler.ts)只提交移动意图。后续权威推进、跨Grid判断、受众分组和Movement广播都由`MapComponent.Update()`与Rust完成。Handler中禁止调用`ObserversOf()`后再手工发送`EntityMove`，否则会产生两套位置广播。
+[`C2M_MoveHandler`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/hotfix/mapHost/handlers/C2M_MoveHandler.ts)只提交移动意图。后续权威推进、跨Grid判断、受众分组和Movement广播都由`MapComponent.Update()`与Rust完成。Handler中禁止调用`ObserversOf()`后再手工发送`EntityMove`，否则会产生两套位置广播。
 
 ### 创建和销毁Unit：业务不要直接Attach/Detach
 
-玩家进入由[`MapComponent.PlayerEntered/PumpPlayerEntries`](../../app/model/mmorpg/map/MapComponent.ts)统一排队Attach；玩家离开由`RemovePlayer()`先Detach再Dispose。普通业务创建怪物时也应该通过地图Unit工厂和统一生命周期入口，而不是直接调用：
+玩家进入由[`MapComponent.PlayerEntered/PumpPlayerEntries`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/model/map/MapComponent.ts)统一排队Attach；玩家离开由`RemovePlayer()`先Detach再Dispose。普通业务创建怪物时也应该通过地图Unit工厂和统一生命周期入口，而不是直接调用：
 
 ```ts
 // 错误示例：业务层不得调用Native AOI op。

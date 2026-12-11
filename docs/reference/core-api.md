@@ -25,7 +25,7 @@
 
 - `TimerSystem.NewOnceTimer(delayMs, callback)`：创建一次性游戏定时器。
 - `TimerSystem.NewRepeatedTimer(intervalMs, callback)`：创建重复游戏定时器；Process 卡顿时只触发一次并跳过过期周期，不突发补齐。
-- `TimerSystem.Cancel(timerId, reason)`：立即取消定时器并至多通知一次取消回调。
+- `TimerSystem.Cancel(timerId, reason)`：先从活动 `timers` 表与最小堆物理摘除（`removeAt` 维护 `heapIndex` 一致性）并清空 `callback`/`onCancelled` 引用，再至多投递一次取消回调；长延迟定时器取消后不再滞留堆节点与闭包引用。`__update` 先弹出并冻结本轮到期集合，派发前按 `timers.get(id) === timer` 核对身份；`InFlightCount` 统计所有已触发但尚未完成的回调（含排队中的 Actor 回调与取消通知），销毁所有者不会提前清零；`OnDestroy` 仅清理活动表与堆引用，不触发 `onCancelled`。
 - `TimerSystem.WaitAsync(delayMs)`：兼容的游戏时钟等待能力，**禁止游戏业务调用**（2026-09-17 硬约束）；仅供受控基础设施/测试使用，不是 Rust/Tokio IO 超时。业务延迟必须使用所有者 `NewOnceTimer/NewRepeatedTimer` 方法名回调，不能用 Promise 或 `.then` 包装绕过，见[时间调度规则](../patterns/timer-update-and-action.md)。
 - `TimerSystem.ServerTime()`：返回当前Unix毫秒；框架不提供`TimerComponent`同类型别名。
 - Component 实现同步 `Update(): void`、`LateUpdate(): void` 或 `FrameFlush(): void` 后，会在 `AddComponent` 成功时自动注册，在 `RemoveComponent`/销毁时自动注销。每个固定逻辑帧严格按 `Update -> LateUpdate -> FrameFlush` 执行，三个阶段都禁止返回 Promise。
@@ -65,6 +65,8 @@
 - `onClientReceive(connectionId)`：客户端帧进入Scene mailbox时的轻量连接活动钩子；禁止I/O和业务分发。
 - `onClientSendQueued(connectionIds)`：出站帧进入宿主队列时的观测钩子；不代表写入成功，也不能用于存活续期。
 - `consumeClientControlFrame(connectionId, frame)`：在协议Handler和Session mailbox之前同步消费连接控制帧；只允许心跳等O(1)连接状态更新，返回`true`会跳过Registry，禁止承载业务消息或异步逻辑。
+- `EntrySceneOptions.runtimeCapabilities`：仅在构造期声明本节点只读能力（默认 `["resourceLeaseFenceV1"]`），运行期通过 `getRuntimeCapabilities()`/`hasRuntimeCapability(cap)` 只读查询，不提供运行期可变修改入口。
+- `installGateLeaseFloor` / `advanceResourceAuthorityEra` / `verifyResourceLease` / `requireResourceLease` / `sendClientFrameWithLease`：跨机资源租约下界安装、异步恢复后二次核验与 Gate 出站过滤入口（详见[RPC与Actor正确性](rpc-actor-correctness.md#跨机资源租约栅栏gate-就绪屏障与只读能力声明)）。
 - EntryScene 也继承 `Entity`，可使用 `AddComponent/GetComponent/RemoveComponent` 组织业务能力。
 
 ## 装饰器

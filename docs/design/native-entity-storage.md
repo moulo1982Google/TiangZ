@@ -114,3 +114,23 @@ npm run perf:native-storage
 正式Runtime已迁移到生成的Unit/Item类型池和Unit冷热布局，并保留generation handle、通用标量op、销毁校验、Numeric挂载和现有移动回归。本轮仍未实现AOI；纯布局基准只证明数据访问与内存工作集改善，地图容量结论必须等待高负载A/B。
 
 帧尾路径复用玩家handle与records容器，并直接编码到最终交给V8的输出buffer，避免先生成frame再复制以及逐玩家临时`Vec`。最终输出buffer必须转移所有权，不能跨帧复用。当前没有足够的帧生命周期临时对象图支撑在生产Runtime引入Bump allocator；只有分配Profile证明仍存在大量“同帧创建、帧末整体释放”的对象后，才允许用隔离A/B候选重新评估。
+
+## V8 线程所有权与 `V8ThreadToken`（v0.8）
+
+为从编译期和运行期双重杜绝异步 Worker 线程误触 V8 线程局部实体存储，v0.8 在 `src/v8_thread_token.rs` 建立了统一的 V8 线程凭证与受控存储原语：
+
+- **单一 `tiangz_transport` 库 crate 收敛**：`V8ThreadToken` 及全局活动 isolate 登记表（`ACTIVE_ISOLATES`）、单调代次分配器（`NEXT_ISOLATE_INSTANCE_ID`）与线程局部槽（`CURRENT_ISOLATE_INSTANCE`）只定义于唯一库 crate `tiangz_transport`（`Cargo.toml` `[lib] path = "src/transport_lib.rs"`）。宿主二进制与所有外置模块 Native crate 链接同一份符号，避免各自维护独立静态表导致校验失效。
+- **`V8ThreadToken<'op>` 零成本编译期隔离**：
+  - 内部持有 `PhantomData<(Cell<&'op ()>, Rc<()>)>`，编译期强制 `!Send`、`!Sync`、封闭构造（不可外部伪造）且具有不变生命周期 `'op`（无法逃逸出同步调用闭包作用域），仓库内置 `compile_fail` doctest 持续守护上述约束。
+  - 同步 op 统一通过 `with_v8_op_token(&OpState, |token| ...)` 从宿主安装的 `V8IsolateBinding` 双重核验 `ThreadId` 与活动实例代次后借出凭证；同一同步 op 内可通过 `token.reborrow()` 向多个适配器按值传递短生命周期凭证。
+- **`V8IsolateOwnerGuard` 与 `V8IsolateBinding`**：
+  - 每个 `JsRuntime` 启动时在 `deno_core::OpState` 存入 `V8IsolateBinding`（内部持有 `!Send + !Sync` 的 `V8IsolateOwnerGuard`），Drop 时按精确 `V8IsolateInstanceId` 注销全局表与 TLS。
+  - 同一线程在旧 isolate 尚未注销前重复登记会明确失败（`V8ThreadTokenError::AlreadyRegistered`）；跨线程校验返回 `WrongThread`；过时代次返回 `InstanceMismatch` 或 `NotRegistered`。
+- **`V8ThreadLocalCell<T>`**：
+  - 提供 `const fn new()` 直接用于 `thread_local!`，所有读写入口（`with` / `with_mut` / `with_existing` / `clear`）必须传入 `&V8ThreadToken<'_>` 并在接触内部 TLS 前调用 `token.verify()`。
+  - 检测同线程重入借用（`V8ThreadTokenError::ReentrantBorrow`），并按 `V8IsolateInstanceId` 隔离数据——同线程重建新 isolate 时自动丢弃上一代残留数据，防止跨代串读。
+- **`EntityWritebackGuard` 异步回写守卫**：
+  - 异步 Native Worker 计算结束回到 V8 线程写回权威实体前，应使用 `EntityWritebackGuard::new(handle_generation, business_version).verify(actual_generation, actual_version)` 校验，显式区分 `WritebackConflict::HandleGenerationMismatch`（实体已销毁或槽位复用）与 `WritebackConflict::BusinessVersionMismatch`（已被主线程并发修改）。
+- **Preflight Isolate 生命周期边界**（`src/process.rs`）：
+  - 启动期隔离预检（`create_preflight_runtime`）置于显式词法作用域块内运行并在主 `create_runtime` 创建前完成析构，避免同线程两个 `V8IsolateBinding` 重叠；
+  - 运行期在线热更预检（`prepare_hotfix_reload`）始终在独立的 `"hotfix-preflight"` OS 线程创建临时 isolate，与主 V8 线程的 `V8IsolateBinding` 物理隔离。

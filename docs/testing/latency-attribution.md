@@ -1,12 +1,12 @@
 # DBProxy 尾延迟归因（2026-09-07）
 
-**最新结论：r6 在 NVMe PG 路径下完整 30 分钟、五次故障、最终对账及独立审计通过。** 冻结 DBProxy `0114af0` / TiangZ `d7af251`；北京时间 21:17:52–21:47:52 负载，21:48:20 最终对账通过。206,742 次成功读取，旧读/缺失/不变量错误均 0；AOF 64 条、819 条事件、1,638 条快照、819 条不可变事实和 2 条真实交易审计对账通过。保留 3 次恢复登录重试和所有暂时错误，详见[最终报告](../../../TiangZ-DBProxy/docs/storage-path-acceptance-2026-09-07.md)。机械盘 r4 仍为失败，NVMe 的效果不能算作代码收益；以下同日条目是当时过程记录。
+**最新结论：r6 在 NVMe PG 路径下完整 30 分钟、五次故障、最终对账及独立审计通过。** 冻结 DBProxy `0114af0` / TiangZ `d7af251`；北京时间 21:17:52–21:47:52 负载，21:48:20 最终对账通过。206,742 次成功读取，旧读/缺失/不变量错误均 0；AOF 64 条、819 条事件、1,638 条快照、819 条不可变事实和 2 条真实交易审计对账通过。保留 3 次恢复登录重试和所有暂时错误，详见[最终报告](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/storage-path-acceptance-2026-09-07.md)。机械盘 r4 仍为失败，NVMe 的效果不能算作代码收益；以下同日条目是当时过程记录。
 
-NVMe r5 在约第 19 分钟因探针建连收到 Windows 10055 中断，正常阶段已完成游戏检查及 131,502 次读取无错误，仍无最终对账。控制器补接探针既有的 Windows `--source-ip` 功能，按轮次和地图隔离本地源地址并记录事件，业务超时/错误断言不变；具体 OS 根因尚未确定，须新轮次验证。详见相邻仓库[存储路径验收](../../../TiangZ-DBProxy/docs/storage-path-acceptance-2026-09-07.md)。
+NVMe r5 在约第 19 分钟因探针建连收到 Windows 10055 中断，正常阶段已完成游戏检查及 131,502 次读取无错误，仍无最终对账。控制器补接探针既有的 Windows `--source-ip` 功能，按轮次和地图隔离本地源地址并记录事件，业务超时/错误断言不变；具体 OS 根因尚未确定，须新轮次验证。详见相邻仓库[存储路径验收](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/storage-path-acceptance-2026-09-07.md)。
 
 该控制器改动后 `verify:quick` 再次 23 步通过，codegen 无 Git 差异；独立 loopback 源地址诊断 400 次连接通过，日志保存为 `tiangz-quick-r2.log` 与 `loopback-source-check.json`。
 
-最新 r4（DBProxy `e364361` / TiangZ `e6dfcc2`）约第 21 分钟正常阶段失败，地图 100 有 1 次探针和 1 次移动超时。失败窗口缓存同步约 5 ms、PG 排队约 428 ms、执行约 242 ms；没有 AOF/最终对账。两客户端同步提交对照在机械盘路径为 17.78 TPS、NVMe 专用路径为 914.4 TPS，均保持 fsync/synchronous_commit 开启。后续先用相同产品和业务参数验证独立存储路径，不将介质差异伪装成代码收益，详见[存储路径验收](../../../TiangZ-DBProxy/docs/storage-path-acceptance-2026-09-07.md)。
+最新 r4（DBProxy `e364361` / TiangZ `e6dfcc2`）约第 21 分钟正常阶段失败，地图 100 有 1 次探针和 1 次移动超时。失败窗口缓存同步约 5 ms、PG 排队约 428 ms、执行约 242 ms；没有 AOF/最终对账。两客户端同步提交对照在机械盘路径为 17.78 TPS、NVMe 专用路径为 914.4 TPS，均保持 fsync/synchronous_commit 开启。后续先用相同产品和业务参数验证独立存储路径，不将介质差异伪装成代码收益，详见[存储路径验收](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/storage-path-acceptance-2026-09-07.md)。
 
 最新候选 DBProxy `6104111` / TiangZ `b5bf8eb` 的 `20260907-cleanup-batch-30m-r3`：139 项默认、33 项真实数据库/故障及 7 项控制器测试通过。100 玩家启动 p99 为 335/324 ms；截至约第 23 分钟健康阶段检查均通过。cache、PG、可靠 Redis 恢复完成，累计 6 次恢复登录重试，缓存恢复窗口有 3 个地图检查未通过。AOF 故障中 64 条已 ACK，Redis 重启后固定等待 10 秒仍处于 BusyLoading，控制器失败退出，无最终对账，不能记作 30 分钟通过。
 
@@ -14,7 +14,7 @@ NVMe r5 在约第 19 分钟因探针建连收到 Windows 10055 中断，正常�
 
 控制器修改后的 `npm run verify:quick` 全部 23 步通过，包含 codegen、严格 Clippy 和 Rust 全目标测试；生成物无 Git 差异，保留既有 Windows LNK4098 链接警告。DBProxy 最终格式与严格 Clippy 通过。完整 Runtime `verify`、发布门禁、七天长稳及 WoW335 实机验收未运行；本次没有运行时边界改动。
 
-后续首轮 `20260907-cleanup-30m-r1`：候选 DBProxy `24d66b7` / TiangZ `2597c8f` 的 100 玩家启动通过，18 分钟后的健康阶段地图 100 出现 1 次探针和 2 次移动超时。三次故障恢复通过但 AOF/最终对账未执行，不能记作 30 分钟通过。失败窗口缓存同步约 2 ms，PG 排队均值约 665 ms、操作约 279 ms；SDK 仍有长等待。进一步定位并减少同库 SaveMulti 的分片提交次数，详见相邻仓库[批次提交](../../../TiangZ-DBProxy/docs/snapshot-batch-commit.md)。
+后续首轮 `20260907-cleanup-30m-r1`：候选 DBProxy `24d66b7` / TiangZ `2597c8f` 的 100 玩家启动通过，18 分钟后的健康阶段地图 100 出现 1 次探针和 2 次移动超时。三次故障恢复通过但 AOF/最终对账未执行，不能记作 30 分钟通过。失败窗口缓存同步约 2 ms，PG 排队均值约 665 ms、操作约 279 ms；SDK 仍有长等待。进一步定位并减少同库 SaveMulti 的分片提交次数，详见相邻仓库[批次提交](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/snapshot-batch-commit.md)。
 
 ## 后续修复：提交后清理
 
@@ -202,7 +202,7 @@ DBProxy `cargo build --workspace --release --locked -j1` 通过；双仓库 diff
 
 正式启动现场两张地图 SDK 队列累计均值约 1.606/2.161 秒，共 46 个样本超过 5 秒，伴随 Actor/Scene RPC 超时；这不是稳态窗口。该轮没有相同 PG 排队超时日志，主 DBProxy 的启动采样 PG 队列 p99 在 500–1,000 ms 桶，修复 ACK p99 在 1–2 秒桶，不相加不同阶段 p99。本机 Docker 数据 VHD 位于机械盘，单次 8 KiB fdatasync 短时实测约 54 ms；这是明确的同步成本证据，未做 SSD 对照，不能声称所有游戏错误的唯一根因已经确认。
 
-正式轮次最低可用内存 10.739 GiB、CPU 采样峰值 8.60%，资源守卫及指标抓取失败均 0。进程已清理、验收端口已释放、三只演练数据库容器健康。完整结果、构建日志位置与后续边界见[DBProxy 提交后验收记录](../../../TiangZ-DBProxy/docs/pg-queue-acceptance-2026-09-07.md)。未迁移 Docker 数据、未放宽超时或持久化配置，未执行完整 TiangZ quick/release/runtime 门禁、七天或 WoW335 实机验收。
+正式轮次最低可用内存 10.739 GiB、CPU 采样峰值 8.60%，资源守卫及指标抓取失败均 0。进程已清理、验收端口已释放、三只演练数据库容器健康。完整结果、构建日志位置与后续边界见[DBProxy 提交后验收记录](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/pg-queue-acceptance-2026-09-07.md)。未迁移 Docker 数据、未放宽超时或持久化配置，未执行完整 TiangZ quick/release/runtime 门禁、七天或 WoW335 实机验收。
 
 ## 第四步：缓存预算分离后的 r13 验证
 

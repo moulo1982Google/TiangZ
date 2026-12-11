@@ -1,5 +1,27 @@
 # 2026-09-16 模块拆分后的当前事实
 
+## 2026-12-11：v0.8 运行时演进契约摘要
+
+本批在保持既有协议与默认路径 100% 兼容的前提下新增六组运行时与协议基础能力（涉及 Rust 宿主、`app/core` 与模型启动边界，需完整重建宿主并重启 Process，不可仅热更投递）：
+
+- **跨机资源租约信封、错误码、Gate 屏障与只读能力**：
+  - 新增 Core 保留内部 msgcode `ResourceLease = 29995`（`app/core/process/InternalFrameProtocol.ts`、`src/transport.rs`）：v1 固定头 28 字节（`msgCode u16 BE + version u8(=1) + flags u8(=0) + authorityEra u64 LE + epoch u64 LE + 4×u16 BE UTF-8 长度`）+ 4 段 UTF-8 身份字段 + 内嵌帧，总长上限 `1 MiB`；与 `Trace = 29996` 最多叠放 2 层且单帧禁止重复嵌套 `ResourceLease`；Inner TCP 自动解包并保留内层 `ActorLocation (29999)` 与 protobuf field 90 `rpcId` 多路复用。
+  - 新增 `SystemErrCode.ResourceLeaseFenceRejected (1018)` 与 `SystemErrCode.CapabilityUnsupported (1019)`（`app/core/protocol/SystemErrCode.ts`），入站早拒、Actor mailbox 入口、`requireResourceLease` 异步二次核验与 Gate 出站过滤均遵循该契约，缺失 `resourceLeaseFenceV1` 时拒绝降级。
+  - `ResourceEpochFenceTable` 为每个 Scene/Gate 独占实例，增长上界 = Scene 生命期内不同受保护资源数；`AdvanceAuthorityEra` 同步清理被新租户 era 支配的旧 `floors`（`authorityEra < newAuthorityEra`），`ForgetFloor(key)` 支持彻底退役资源显式清理且绝不回退 `tenantEraFloors`。
+  - Gate 就绪屏障 `installGateLeaseFloor` 原子安装下界、清空 TS 侧 `#outboundReliable`/`#outboundLatest` 旧代可覆盖下行后返回 `ready: true`（已交接给 Rust `ConnectionWriter`/`OutboundSpills` 的至多一批残留由客户端按地图/资源代次丢弃兜底）；`committedFactEventId` 绕过同 era 覆盖丢弃并按 `16384` 上限 FIFO 去重。
+  - `EntrySceneOptions.runtimeCapabilities` 为构造期只读配置（默认 `["resourceLeaseFenceV1"]`），运行期不可修改，仅提供 `getRuntimeCapabilities()`/`hasRuntimeCapability()` 只读查询。详见[配置与协议参考](../reference/config-and-protocol.md#core-保留内部信封internalframemsgcode)与[RPC与Actor正确性](../reference/rpc-actor-correctness.md#跨机资源租约栅栏gate-就绪屏障与只读能力声明)。
+- **端点级外部线协议编解码器（`externalWireCodec`）**：
+  - Scene 冷配置 `externalWireCodec` 内置 4 种受信任 Rust 实现：`tiangz-v1`（默认零拷贝透传）、`external-envelope-v1`（6B 头 `"XE"` + `u16 LE msgcode`）、`custom-tcp-frame-v1`（10B 头 `"TZCF"` + `u32 LE body_len`，自定义增量 TCP 分帧）、`session-stateful-v1`（14B 头 `"XS"` + `session_tag/seq` XOR 掩码，不可共享广播编码）。
+  - `Inner` 严禁配置非默认 codec 且运行期永远绕过；自定义增量分帧仅允许显式 `audience=outer` 且 `protocol=tcp`，强制 `consumed > 0`、`maxPartialFrameBytes` 与不随滴灌重置的 `partialFrameTimeoutMs`；支持有界 `RpcCorrelationTable` 与 `BroadcastEncodeCache`。真实 Node TCP 客户端往返见 `tests/unit/external_wire_codec_client_roundtrip.test.ts`，完整线格式见[传输协议与 I/O Backend](../reference/transport-backend.md#端点级外部线协议编解码器externalwirecodec)。
+- **Native Worker v2 二进制 ABI、三态撤单与两级 RAII 预算**：
+  - 保留旧字符串 `op_native_worker_call`，新增 `op_native_worker_{submit,await,cancel,release}_binary`、12B 小端 v2 帧头（`version=2, flags=0|1, op_id, payload_bytes`）与 22B 黄金向量。
+  - 撤单三态 `CancelAck`：`Queued -> Removed`（立即摘链释放槽位与输入预算、零执行）、`Running -> Requested`（协作标志 `WorkerContext::is_cancelled()`）、`Free/Retired/代次不符 -> TooLate`。
+  - 计算前预留 `max_output_bytes` 并在合法输出后 `OutputByteLease::shrink_to` 立即退还差额；`GuardedBinaryDelivery`/`GuardedTextDelivery` 在 `ToV8` 交付瞬间按原 `worker_idx` 精准归还预算；`PendingWorkBreakdown`（配合 `UndeliveredToken`）无重叠拆分 `queued/running/awaiting_delivery/active_drains/stopping_threads`；`drain` 不可逆。详见[模块 Native 专用计算线程](../design/native-workers.md#v08-二进制-v2-abi三态撤单与两级-raii-预算)。
+- **`V8ThreadToken` 与单一 `tiangz_transport` 收敛**：
+  - `V8ThreadToken<'op>`（`!Send + !Sync`、封闭构造、不变 `'op`）、`V8IsolateBinding`、`V8ThreadLocalCell<T>`（按 `V8IsolateInstanceId` 隔离与重入检测）与 `EntityWritebackGuard` 统一收敛到唯一库 crate `tiangz_transport`（`src/transport_lib.rs`）；启动预检 isolate 在主 `create_runtime` 前析构，热更预检在独立 `hotfix-preflight` 线程运行。详见[Rust 权威实体数据](../design/native-entity-storage.md#v8-线程所有权与-v8threadtokenv08)。
+- **`TimerSystem.Cancel` 物理摘除与 `InFlightCount`**：
+  - `TimerSystem.Cancel` 先从活动 `timers` Map 与最小堆 `removeAt` 物理摘除并清空 `callback`/`onCancelled` 引用，再调用 `onCancelled`；`__update` 先弹出冻结到期集合并在派发前核对身份；`InFlightCount` 计至回调/取消通知真实完成；`OnDestroy` 仅清理 Map 与堆引用，不触发 `onCancelled`。详见[Core API 参考](../reference/core-api.md#timersystem-与-iupdate)。
+
 ## 2026-12-04：v0.7.12 运行时异常隔离、FFI 边界与静态门禁加固
 
 **修复复核**　针对 `c0672dbd..76df0106` 及后续增量复核检出的问题均已收口并建立跨语言一对一回归入口（`npm run test:audit-regressions`，按真机实跑 `executedPassed`、静态检查 `staticOnly`、工具链跳过 `skipped` 与 `failed` 四态分列报告，杜绝把未实跑目标计入通过）。
@@ -512,37 +534,37 @@ H3验收夹具已固定正式DBProxy的 `writes[].record` 匹配，并在热更�
 
 2026-09-17 SLG D1夹具隔离失败：run-cHJ8WY在D1提前退出；补齐子进程stdout/stderr日志后，run-TC9Bun确认StorageBackend初始化报publisher endpoint changed，尚未执行读取断言。原因是独立存储测试与SLG共用PG数据库，却以宿主机缓存Redis地址注册已被容器队列Redis占用的legacy Publisher。正确做法是在本轮隔离PG容器内创建authority_probe专用数据库；SLG原子批量探针仍检查SLG数据库，存储级断言单独标明范围。禁止清空Publisher注册表、放宽端点校验或手改构建哈希。复测：在Examples/packages/slg执行node tools/authoritative_acceptance.mjs build，再run --cases D1 --rounds 1 --confirm isolated-slg-authoritative-test；失败证据为temp/authoritative-acceptance/run-TC9Bun/D1-1/sql-snapshot-probe.log。修复后的结果以新报告为准。
 
-2026-09-17 七日测试复测入口：[分析基线及对应提交核验](external-7d-analysis-baseline-20260917.md)，[三组复测清单](../../../TiangZ-Examples/tools/chaos/retest-7d-findings.md)。新增缓存写超时回归已编译未实跑；DBProxy缺口尚未修复。不得将最终状态恢复当作运行期无旧读，也不得遗漏Relay最终核验失败。
+2026-09-17 七日测试复测入口：[分析基线及对应提交核验](external-7d-analysis-baseline-20260917.md)，[三组复测清单](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/tools/chaos/retest-7d-findings.md)。新增缓存写超时回归已编译未实跑；DBProxy缺口尚未修复。不得将最终状态恢复当作运行期无旧读，也不得遗漏Relay最终核验失败。
 
 ## AI续接必读：失败教训
 
 2026-09-17 90分钟验收首次启动run-MeA1nL失败：夹具把主endpoint重复放入endpoints（failoverEndpoints旧别名），宿主在连接前正确拒绝；尚未进入业务或计时。修复为endpoint=A、failoverEndpoints=[B]，不放宽运行时校验。原报告和卷保留，隔离容器已停止。配置/源码改变后经正式build/check再开新报告，不能覆盖旧失败或手改构建哈希。
 
 
-2026-09-17 SLG热更夹具：Examples/packages/slg的test:acceptance新增build-hotfix及smoke30计划。隔离副本使用正式Luban/proto/Bundle生成四种代码配置配对和对应启动包；H/J的25子项已接入，新增acceptance90全42项目单轮预算及B组各3分钟恢复观察；真实数据库故障轮次尚未运行，不能宣称完整三轮通过。H8复用已有outbound_lanes自定义指标，H5d通过冻结Model的不可替换方法槽测试现有提交回滚；不修改Core或Rust。18项纯工具测试、正式候选构建、SLG检查及框架回滚自测通过。配置校验使用现有gameConfig.validator，不改Core；Luban int/long可能生成相同TS schema，负向测试必须验证实际指纹变化。见[实施与覆盖边界](../../../TiangZ-Examples/packages/slg/docs/authoritative-read-acceptance.md)。
+2026-09-17 SLG热更夹具：Examples/packages/slg的test:acceptance新增build-hotfix及smoke30计划。隔离副本使用正式Luban/proto/Bundle生成四种代码配置配对和对应启动包；H/J的25子项已接入，新增acceptance90全42项目单轮预算及B组各3分钟恢复观察；真实数据库故障轮次尚未运行，不能宣称完整三轮通过。H8复用已有outbound_lanes自定义指标，H5d通过冻结Model的不可替换方法槽测试现有提交回滚；不修改Core或Rust。18项纯工具测试、正式候选构建、SLG检查及框架回滚自测通过。配置校验使用现有gameConfig.validator，不改Core；Luban int/long可能生成相同TS schema，负向测试必须验证实际指纹变化。见[实施与覆盖边界](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/authoritative-read-acceptance.md)。
 
 
 2026-09-17 本轮主工程verify:quick完整运行：30项通过、1项verify:no-local-traces失败，命中既有tools/ai-assistants/check.mjs:38的本地盘符检测正则；本轮没有修改/豁免该工具。cargo fmt/clippy/test通过，不能据此称完整门禁已通过。
 
-2026-09-17 SLG驻留与前台恢复已实现：默认最后请求后5分钟保留已确认玩家内存，命中不Load；回收不删除离线任务，启动扫描恢复截止Timer；独立receipt不被战报覆盖；玩家独立互斥，地图变化才原子写玩家+世界。仍是32玩家、单世界无鉴权Demo，不是正式PlayerHost。配置在模块model/residency.json，属于Model构建期输入，改后重建重启。29条针对性测试、2条恢复工具计划测试和无DB真实WebSocket断开11秒重连通过；旧数据库强杀报告不能充当本轮验收。详见[实现/配置/测试边界](../../../TiangZ-Examples/packages/slg/docs/player-residency-and-foreground.md)。Model配置不得逃出modelRoots；不要覆盖基类私有timers字段。假基类测试不能代替真实模块check/build。
+2026-09-17 SLG驻留与前台恢复已实现：默认最后请求后5分钟保留已确认玩家内存，命中不Load；回收不删除离线任务，启动扫描恢复截止Timer；独立receipt不被战报覆盖；玩家独立互斥，地图变化才原子写玩家+世界。仍是32玩家、单世界无鉴权Demo，不是正式PlayerHost。配置在模块model/residency.json，属于Model构建期输入，改后重建重启。29条针对性测试、2条恢复工具计划测试和无DB真实WebSocket断开11秒重连通过；旧数据库强杀报告不能充当本轮验收。详见[实现/配置/测试边界](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/player-residency-and-foreground.md)。Model配置不得逃出modelRoots；不要覆盖基类私有timers字段。假基类测试不能代替真实模块check/build。
 
-2026-09-17 新增DBProxy按精确namespace选择权威PG读取，默认缓存语义未改；game复测配置启用player，SLG配置源码启用玩家/世界namespace，尚未部署运行镜像。真实TCP旧/负缓存与PG阻塞回归三轮通过，保活及最终保存顺序22项相关测试通过。完整登录耗时、SLG新镜像恢复仍待验收；不能称全局缓存旧读已修复。升级/命令/证据见[权威恢复读取](../../../TiangZ-DBProxy/docs/authoritative-recovery-reads.md)。
+2026-09-17 新增DBProxy按精确namespace选择权威PG读取，默认缓存语义未改；game复测配置启用player，SLG配置源码启用玩家/世界namespace，尚未部署运行镜像。真实TCP旧/负缓存与PG阻塞回归三轮通过，保活及最终保存顺序22项相关测试通过。完整登录耗时、SLG新镜像恢复仍待验收；不能称全局缓存旧读已修复。升级/命令/证据见[权威恢复读取](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/authoritative-recovery-reads.md)。
 
-2026-09-17 PG性能先结合资源/参数做并发阶梯，寻找工作区间；不把max_connections当最佳并发，不用过载档位代表正常延迟。多区服共享PG须汇总活动连接预算。见[登录容量方法与待完成端到端步骤](../../../TiangZ-DBProxy/docs/login-capacity-method.md)。保活存储边界新增3项控制流回归；完整登录时延仍未测量。
+2026-09-17 PG性能先结合资源/参数做并发阶梯，寻找工作区间；不把max_connections当最佳并发，不用过载档位代表正常延迟。多区服共享PG须汇总活动连接预算。见[登录容量方法与待完成端到端步骤](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/login-capacity-method.md)。保活存储边界新增3项控制流回归；完整登录时延仍未测量。
 
-2026-09-17 登录性能必须区分保活Actor复用与存储冷加载。保活复用不应重读角色快照；不要把鉴权/账号查询混为角色恢复。已完成24场景存储阶段对比，见[登录存储首轮基线](../../../TiangZ-DBProxy/docs/login-storage-comparison-20260917.md)，不代表完整登录性能。
+2026-09-17 登录性能必须区分保活Actor复用与存储冷加载。保活复用不应重读角色快照；不要把鉴权/账号查询混为角色恢复。已完成24场景存储阶段对比，见[登录存储首轮基线](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/login-storage-comparison-20260917.md)，不代表完整登录性能。
 
-2026-09-17 缓存旧读已在隔离PG/Redis连续16轮复现，用户要求提前结束30分钟计划；服务代码尚未修复。见[本机复现与代码分析](../../../TiangZ-DBProxy/docs/old-cache-reproduction-20260917.md)。不要继续宣称仅有静态推测，也不要称已完成30分钟或TCP端到端验收。
+2026-09-17 缓存旧读已在隔离PG/Redis连续16轮复现，用户要求提前结束30分钟计划；服务代码尚未修复。见[本机复现与代码分析](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/old-cache-reproduction-20260917.md)。不要继续宣称仅有静态推测，也不要称已完成30分钟或TCP端到端验收。
 
-SLG新增小规模真实存储强杀脚本，入口 Examples `reliability -- plan --suite slg`，保留原MMORPG game且不随all加入；隔离环境不复用开发数据库，详见[恢复测试](../../../TiangZ-Examples/packages/slg/docs/recovery-test.md)。PG初始化socket就绪不等于TCP就绪，容器健康检查需匹配消费者使用的TCP；本轮第一次隔离启动因该夹具问题失败，不能算游戏恢复失败或通过。最终结果读取实际report。
+SLG新增小规模真实存储强杀脚本，入口 Examples `reliability -- plan --suite slg`，保留原MMORPG game且不随all加入；隔离环境不复用开发数据库，详见[恢复测试](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/recovery-test.md)。PG初始化socket就绪不等于TCP就绪，容器健康检查需匹配消费者使用的TCP；本轮第一次隔离启动因该夹具问题失败，不能算游戏恢复失败或通过。最终结果读取实际report。
 
 2026-09-17 SLG恢复验收：修复夹具后两轮各7项通过、共16次强杀，最终报告 Examples/packages/slg/temp/recovery/run-iaAz8o/report.json；真实SQL对账和清理通过，演练卷保留且容器停止。最终控制器哈希已核对。只证明单场景3玩家关键崩溃边界，不证明独立PlayerHost、数据库自身故障或500玩家长稳。后者等待用户另行安排。
 
 AI 技能可复用规则入口：[技能开发约束](skill-development-contract.md)。涵盖模块归属、Timer/Update、同步语义、C/S 协议、数据库结果未知、原子热更与验收证据。源码已收进 tools/ai-assistants，Codex/Claude 便携技能已生成、工作区已同步，Cindy 0.2.0 已原位更新并真实调用验证32条规则；独立 Codex/Claude 客户端尚未运行验收。生成、换机和历史副本边界见 [三端交付说明](assistant-packages.md)。
 
-2026-09-17 SLG 基础玩法已在 Examples/packages/slg 接入（建筑、生产、武将、行军）；仍为单场景 Demo，玩家/世界分记录原子提交，不是独立 PlayerHost。15 条单测及内存模式真实 RPC smoke 通过；真实 DB 崩溃恢复、新 UI 画面、联合演练未验收。见[玩法与复测](../../../TiangZ-Examples/packages/slg/docs/gameplay-demo.md)。**IsHostDbProxyAvailable 仅表示宿主桥存在，不表示进程配置了数据库或数据库可用**；持久模式依据进程配置，配置后故障必须失败，不可退回内存。首次 smoke 因误判失败，修复并重建后通过。
+2026-09-17 SLG 基础玩法已在 Examples/packages/slg 接入（建筑、生产、武将、行军）；仍为单场景 Demo，玩家/世界分记录原子提交，不是独立 PlayerHost。15 条单测及内存模式真实 RPC smoke 通过；真实 DB 崩溃恢复、新 UI 画面、联合演练未验收。见[玩法与复测](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/packages/slg/docs/gameplay-demo.md)。**IsHostDbProxyAvailable 仅表示宿主桥存在，不表示进程配置了数据库或数据库可用**；持久模式依据进程配置，配置后故障必须失败，不可退回内存。首次 smoke 因误判失败，修复并重建后通过。
 
-2026-09-17 三类测试代码整理：Examples `npm run reliability` 默认仅计划，支持hotfix/dbproxy/game分组及独立build/check/run，详情见[入口说明](../../../TiangZ-Examples/tools/chaos/README.md)。已修正旧联合控制器的组合宿主/探针SDK路径和审计证据根，要求所有计划故障都覆盖，新增独立Gate/整组游戏进程强杀。此轮仅静态检查和纯工具单测；用户要求整理后等待指令，**未执行整理后的联合演练**。run会清理专用演练库/Redis，不能默认运行，更不能把上轮热更或历史DB报告算作当前三组通过。
+2026-09-17 三类测试代码整理：Examples `npm run reliability` 默认仅计划，支持hotfix/dbproxy/game分组及独立build/check/run，详情见[入口说明](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/tools/chaos/README.md)。已修正旧联合控制器的组合宿主/探针SDK路径和审计证据根，要求所有计划故障都覆盖，新增独立Gate/整组游戏进程强杀。此轮仅静态检查和纯工具单测；用户要求整理后等待指令，**未执行整理后的联合演练**。run会清理专用演练库/Redis，不能默认运行，更不能把上轮热更或历史DB报告算作当前三组通过。
 
 后续遇到可复用的失败必须落到开发文档，不依赖聊天记忆；按现象、根因、正确做法、禁止绕过、复测和证据记录。详细操作见[失败教训与复测流程](business-development-manual.md#失败教训与复测流程)，2026-09-17已记录：
 

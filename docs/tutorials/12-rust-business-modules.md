@@ -38,7 +38,7 @@ src/game/
 4. 在`src/native_data.rs`增加兼容re-export；这是当前生成Extension的稳定导入边界，不承载实现。
 5. 执行生成、类型检查和Rust测试。
 
-当前移动入口是最小op样例：[movement.rs](../../src/game/movement.rs)。[numeric.rs](../../src/game/numeric.rs)演示约定式派生属性、计算失败回滚以及向框架Store原子提交一组脏字段。`.native` op支持`i64`并生成TS `bigint` API；不要用`f64`或`number`承载可能超出安全整数范围的权威值。生成器负责Extension注册、参数范围校验、Host bootstrap和TS `NativeOps` facade，不要手工修改`src/generated/native_ops.rs`。
+当前移动入口是最小op样例：[movement.rs](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/rust/src/game/movement.rs)。[numeric.rs](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/rust/src/game/numeric.rs)演示约定式派生属性、计算失败回滚以及向框架Store原子提交一组脏字段。`.native` op支持`i64`并生成TS `bigint` API；不要用`f64`或`number`承载可能超出安全整数范围的权威值。生成器负责Extension注册、参数范围校验、Host bootstrap和TS `NativeOps` facade，不要手工修改`src/generated/native_ops.rs`。
 
 ## Handler边界
 

@@ -210,9 +210,96 @@ npm run perf:map-capacity -- \
 
 ## 端点级外部线协议编解码器（`externalWireCodec`）
 
-外部 Scene listener 支持可选冷配置 `externalWireCodec`（缺省为 `tiangz-v1` v1 既有零拷贝字节路径，保持全部现有配置与四端 SDK 100% 兼容）：
+外部 Scene listener 支持可选冷配置 `externalWireCodec`（定义于 `src/config.rs` 与 `src/external_wire_codec.rs`），缺省为 `tiangz-v1` v1 既有零拷贝字节路径，保持全部现有配置与四端客户端 SDK 100% 兼容。修改此项属于冷配置变更，必须重启 Process。
 
-- **配置约束**：只允许登记的受信任 Rust 实现（`tiangz-v1`、`external-envelope-v1`、`custom-tcp-frame-v1`、`session-stateful-v1`）；禁止在 `audience=inner` 上配置非默认编解码器；所选 `protocol` 必须在 codec 声明的支持集合内；需要自定义增量 TCP 分帧（`custom-tcp-frame-v1`）时必须显式配置 `audience=outer` 且 `protocol=tcp`；`maxWireFrameBytes`、`maxDecodedBytes`、`maxExpansionRatio`、`maxPendingRpcs`、`pendingRpcTimeoutMs`、`maxPartialFrameBytes`、`partialFrameTimeoutMs`、`maxParseSteps` 均为有界正整数且拒绝非法/零值。
-- **边界与安全**：`Inner` 连接始终走既有内部协议，`mixed/auto` 仅在无歧义完成外部身份分类后进入外部编解码器；编解码器只可产出非内部段（`20000..30000` 以外）且允许的外部 `msgcode`，身份、Session 与访问权限始终由宿主赋值。
-- **自定义 TCP 分帧与资源预算**：增量分帧器返回 `NeedMore / Frame { consumed, payload } / Reject`，宿主强制校验 `consumed > 0`、累计部分帧字节上限与不随滴灌重置的原始部分帧截止时间；输入/标准帧/编码输出的同时驻留与部分帧缓冲均纳入既有 `BufferBudget`，写出复用既有 `ConnectionWriter`、背压与写期限。
-- **RPC 关联与广播复用**：支持独立外部 RPC ID 的编解码器使用带 `session_generation`、容量上限与条目期限的关联表，在正常回复、超时、编码失败、断开与重连时归还条目；RPC 回复、主动推送、广播、重连快照与错误响应均经过所选编解码器；仅当 `(codecId, version)`、能力指纹与影响编码的会话状态完全一致且声明 `shareable_broadcast_encoding == true` 时，广播才在同批内复用编码输出。
+### 配置字段与约束
+
+| 字段 | 类型 | 默认值 | 允许范围 / 约束 |
+|---|---|---|---|
+| `codecId` | string | `"tiangz-v1"` | 1–64 字节 ASCII `[A-Za-z0-9._-]`，须为已登记的受信任 Rust 实现 |
+| `version` | u32 | `1` | 连接建立后固定不变，仅接受已登记版本 |
+| `maxWireFrameBytes` | usize? | `1048576` (1 MiB) | `2..=descriptor.max_wire_frame_bytes` |
+| `maxDecodedBytes` | usize? | `1048576` (1 MiB) | `2..=descriptor.max_decoded_bytes` |
+| `maxExpansionRatio` | u32? | `4` | `1..=64`（约束解压/展开相对线帧长度的最大倍数） |
+| `maxPendingRpcs` | usize? | `1024` | `1..=65536`（每连接外部↔内部 RPC 关联表容量上限） |
+| `pendingRpcTimeoutMs` | u64? | `30000` | `100..=300000` ms（单条外部 RPC 关联生存期限） |
+| `maxPartialFrameBytes` | usize? | `1048640` (`1 MiB + 64`) | `16..=2097152`（自定义 TCP 增量分帧累计部分帧字节上限） |
+| `partialFrameTimeoutMs` | u64? | `5000` | `10..=60000` ms（原始部分帧总截止时间，新分片不重置） |
+| `maxParseSteps` | usize? | `4096` | `1..=1000000`（单帧解析最大步数，防畸形输入 CPU DoS） |
+| `allowedMsgcodes` | `u16[]`? | 无 | 可选白名单；禁止空数组、`0`、内部段 `20000..30000` 与重复项 |
+
+- **Inner 严禁接入**：`audience=inner` 上禁止配置任何非默认 `externalWireCodec`（启动期拒绝）；`Inner` 连接在运行时始终绕过外部编解码器并固定走既有 `StandardLengthPrefixed` 内部协议。`mixed`/`auto` 端点仅在无歧义完成外部身份分类后进入外部编解码器。
+- **自定义 TCP 分帧准入**：启用 `uses_custom_tcp_framer=true` 的实现（`custom-tcp-frame-v1`）时，配置与握手双重强制要求 `audience=outer` 且 `protocol=tcp`（不能用于 `auto`、`websocket`、`kcp` 或 `mixed`/`inner`）。
+- **消息号与权限边界**：解码产出标准内部帧 `[msgcode: u16 BE][protobuf payload]` 后仍须经过 `validate_frame_access(External)` 与 `validate_outer_msgcode`（拒绝 `0` 与 `20000..30000` 内部段），连接身份、Session 与访问权限始终由宿主赋值。
+
+### 内置 4 种受信任编解码器与精确线格式（v1）
+
+| `codecId` | 支持传输 | TCP 外层分帧 | 广播编码复用 | 说明 |
+|---|---|---|---|---|
+| `tiangz-v1` | `auto` / `tcp` / `websocket` / `kcp` | 标准 4B BE 长度头 | 是 | 既有默认零拷贝透传：`[msgcode: u16 BE][protobuf payload]` |
+| `external-envelope-v1` | `auto` / `tcp` / `websocket` / `kcp` | 标准 4B BE 长度头 | 是 | 6B 固定头逻辑包络，支持独立 64 位外部 RPC ID 与零游程展开 |
+| `custom-tcp-frame-v1` | 仅 `outer/tcp` | 自定义增量分帧（无 4B BE 头） | 是 | 10B 固定头 `TZCF` 增量流分帧 + 独立 64 位外部 RPC ID |
+| `session-stateful-v1` | `auto` / `tcp` / `websocket` / `kcp` | 标准 4B BE 长度头 | **否** | 14B 固定头每连接会话标签与递增序号 XOR 掩码，禁止跨连接缓存复用 |
+
+各非默认编解码器的精确字节布局（来源：`src/external_wire_codec.rs`）：
+
+1. **`external-envelope-v1`**（6 字节固定头）：
+   ```text
+   [magic: 2B "XE"][version: u8 = 1][flags: u8][msgcode: u16 LE][external_rpc_id?: u64 LE][body]
+   ```
+   - `flags` 位定义：`0x01`（`FLAG_HAS_EXTERNAL_RPC_ID`，携带 8 字节小端 `external_rpc_id`）、`0x02`（`FLAG_COMPACT_ZERO_RUN`，仅入站按操作码 `0x00 + count:u16 LE` 零填充与字面块受控展开，受 `maxDecodedBytes`、`maxExpansionRatio`、`maxParseSteps` 共同约束）；其他位一律拒绝。
+   - 携带 `0x01` 时，解码先校验 protobuf 结构并剥离客户端自带的 field 90（tag `0xD0 0x05`），再向 `RpcCorrelationTable` 申请内部 `u32 rpcId` 写入 field 90；未带 `0x01` 的非 RPC 帧禁止偷带 field 90（`reject_inbound_smuggled_rpc_id`）。
+
+2. **`custom-tcp-frame-v1`**（10 字节固定头，`OutboundWireFraming::RawCustomTcpWire`，不附加 4 字节 BE 长度前缀）：
+   ```text
+   [magic: 4B "TZCF"][version: u8 = 1][flags: u8][body_len: u32 LE][msgcode: u16 LE][external_rpc_id?: u64 LE][body]
+   ```
+   - `body_len = 2 + (8 if flags & 0x01 else 0) + body.len()`，最小为 `2`；整帧长度 `10 + body_len` 不得超过 `min(maxWireFrameBytes, maxPartialFrameBytes)`。
+   - `flags` 与 RPC field 90 重写规则同 `external-envelope-v1`（支持 `0x01`、`0x02`）。
+   - **增量分帧器契约**：`TcpIncrementalFramer::step(&mut self, buf: &[u8]) -> FramerStep` 返回 `NeedMore`、`Frame { consumed, payload }` 或 `Reject(reason)`。宿主读取器（`IncrementalTcpStreamReader` / `IncrementalTcpBufferDriver`）强制校验 `consumed > 0 && consumed <= buf.len()`、累计部分帧字节上限 `maxPartialFrameBytes`、仅在完整帧边界重置的不随滴灌续期截止时间 `partialFrameTimeoutMs`、残缺 EOF 拒绝，并把部分帧缓冲实时纳入 `BufferBudget` 记账。
+
+3. **`session-stateful-v1`**（14 字节固定头，不可共享广播编码）：
+   ```text
+   [magic: 2B "XS"][version: u8 = 1][flags: u8][session_tag: u32 LE][seq: u32 LE][msgcode: u16 LE][external_rpc_id?: u64 LE][xor_masked_body]
+   ```
+   - `flags` 仅允许 `0x01`（`FLAG_HAS_EXTERNAL_RPC_ID`），不支持 `0x02`。
+   - 服务端出站 `session_tag` 按 `SHA-256("tz.external_wire_codec.session_tag.v1\0" || connection_id_be || session_generation_be)` 的前 4 字节小端派生（若为 `0` 则回退 `0x5A5AA5A5`）；`seq` 每出站帧递增（`wrapping_add(1).max(1)`）。
+   - XOR 掩码算法（`apply_session_xor_mask`）：`key = (session_tag ^ seq.rotate_left(13)).to_le_bytes()`，逐字节 `out[i] = in[i] ^ key[i & 3]`。
+
+### RPC 关联表、广播复用与错误隔离
+
+- **`RpcCorrelationTable`**：绑定连接唯一 `session_generation`，容量上限 `maxPendingRpcs`，单条目超时 `pendingRpcTimeoutMs`（最小堆清理）；拒绝 `external_rpc_id == 0` 与在途重复 ID；在正常回复取出、超时淘汰、编码失败回滚、连接断开与重连销毁时全部归还名额。迟到回复找不到有效关联时返回 `OutboundEncodeResult::DropExpiredRpc` 并静默丢弃。
+- **`BroadcastEncodeCache`**：作用域为单条逻辑广播帧，仅当 `recipient_count > 1`、帧不含 `rpcId`、`descriptor.shareable_broadcast_encoding == true`，且 `(codec_id, version, capability_fingerprint, session_state_fingerprint)` 完全一致时命中缓存复用；缓存存活期间持有对应出站 `BufferReservation`，`session-stateful-v1` 永不进入共享缓存。
+- **故障隔离**：单连接编码失败（`OutboundEncodeError::Codec`）或 KCP 解码失败只关闭对应连接/Session 并归还预算，绝不影响共享 listener 或其他健康连接。
+
+### 兼容客户端对接示例（Node / TypeScript TCP `custom-tcp-frame-v1`）
+
+以下最小帧编解码与 `tests/unit/external_wire_codec_client_roundtrip.test.ts` 一致，可直接通过 `node:net` 对接配置了 `protocol: "tcp", audience: "outer", externalWireCodec: { codecId: "custom-tcp-frame-v1", version: 1 }` 的 Gate：
+
+```ts
+const MAGIC = Buffer.from("TZCF", "ascii");
+const HEADER_LEN = 10;
+const FLAG_HAS_EXTERNAL_RPC_ID = 0x01;
+
+function encodeCustomTcpFrameV1(msgcode: number, extRpcId: bigint | undefined, body: Buffer): Buffer {
+  const flags = extRpcId !== undefined ? FLAG_HAS_EXTERNAL_RPC_ID : 0;
+  const bodyLen = 2 + (extRpcId !== undefined ? 8 : 0) + body.length;
+  const out = Buffer.allocUnsafe(HEADER_LEN + bodyLen);
+  MAGIC.copy(out, 0);
+  out[4] = 1;
+  out[5] = flags;
+  out.writeUInt32LE(bodyLen, 6);
+  out.writeUInt16LE(msgcode, 10);
+  let offset = 12;
+  if (extRpcId !== undefined) {
+    out.writeBigUInt64LE(extRpcId, offset);
+    offset += 8;
+  }
+  body.copy(out, offset);
+  return out;
+}
+// 接收侧按至少 10B 校验 "TZCF" 与 version===1，读取 bodyLen=buf.readUInt32LE(6)，
+// 凑齐 10+bodyLen 后解析 msgcode(u16 LE)、可选 extRpcId(u64 LE) 与 protobuf body。
+```
+
+- **验证边界**：主仓库 `tests/unit/external_wire_codec_client_roundtrip.test.ts` 已通过真实 Node TCP 客户端对接真实 TiangZ Gate 进程，覆盖分片/粘包、并发外部 64 位 RPC ID 往返、服务端主动推送与异常关闭回收；四端游戏客户端 SDK（TypeScript/C#/C++/Godot）默认继续使用 `tiangz-v1`，业务若在某游戏端口切换自定义外部编解码器，需在对应客户端传输层同步实现同一线格式与增量分帧器。

@@ -23,6 +23,11 @@ const rules = [
     pattern: /\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b/g,
     hint: "私网地址应由Environment配置或部署环境注入",
   },
+  {
+    id: "local-sibling-repo-path",
+    pattern: /(?:\.\.[/\\])*(?:TiangZ(?:-DBProxy)?-0\.7)[/\\]/g,
+    hint: "禁止在仓库文档或路径中引用本机兄弟目录（TiangZ-0.7 / TiangZ-DBProxy-0.7），请改用固定提交或 Tag 的 GitHub URL",
+  },
 ];
 
 const violations = [];

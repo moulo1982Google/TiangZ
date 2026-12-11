@@ -2,7 +2,37 @@
 
 2026-09-30：模块同步 Native op 不变。新增显式 `native.workers` 清单，每项声明 name、capacity（含运行中的任务）、maxInputBytes、maxOutputBytes。每项在一个 Process 中拥有一个专用 FIFO 线程；模块导出 `native_data::worker_<name>(String) -> Result<String, String>`，禁止访问 V8 或回调 TS。此阶段仅提供字符串粗粒度边界，不修改独立 Native 语言的语法。
 
-生成的 Model facade 返回 Promise，并提供 stats 与不可逆 drain。超时/丢弃 Promise 不取消已准入计算，也不提前释放容量。过载、输入过大、停止接单显式拒绝；计算错误和 panic 返回失败，不能冒充业务结果。0.7整合时补齐错误输出边界：`maxOutputBytes`按UTF-8字节约束计算函数的成功字符串和业务错误字符串，超限替换为固定的宿主诊断；panic等固定诊断保持原分类，不携带超限原文。固定诊断有常量长度，不承诺小于每个业务输出配置。上限不限制计算函数内部内存。
+生成的 Model facade 返回 Promise，并提供 stats 与不可逆 drain。**传统字符串 v1 入口（`op_native_worker_call`）**保留与既有模块 100% 兼容：超时或丢弃 Promise 不取消已准入计算，也不提前释放容量。过载、输入过大、停止接单显式拒绝；计算错误和 panic 返回失败，不能冒充业务结果。0.7整合时补齐错误输出边界：`maxOutputBytes`按UTF-8字节约束计算函数的成功字符串和业务错误字符串，超限替换为固定的宿主诊断；panic等固定诊断保持原分类，不携带超限原文。固定诊断有常量长度，不承诺小于每个业务输出配置。上限不限制计算函数内部内存。
+
+## v0.8 二进制 v2 ABI、三态撤单与两级 RAII 预算
+
+v0.8 在保留上述字符串 v1 入口的同时，在 `src/native_worker.rs` 新增二进制 v2 异步计算契约（`BinaryWorkerSpec`）：
+
+- **Deno Host Ops**：
+  - `op_native_worker_submit_binary(name, input: Uint8Array) -> TaskHandle`：同步准入并返回含 `{ hostInstanceId, workerId, slotIndex, slotGeneration }` 的句柄；句柄绑定的定长槽位在代次触达 `max_slot_generation`（默认 `u32::MAX`）时永久退役，杜绝旧句柄误取消新任务。
+  - `op_native_worker_await_binary(handle) -> Promise<Uint8Array>`：等待并取回二进制响应帧（通过 `GuardedBinaryDelivery` 在 `ToV8::to_v8` 交付瞬间精准释放预算）。
+  - `op_native_worker_cancel_binary(handle) -> "removed" | "requested" | "tooLate"`：发起三态撤单（`CancelAck`）。
+  - `op_native_worker_release_binary(handle) -> boolean`：主动放弃句柄（若仍排队会触发撤单并立即归还交付预算）。
+  - 共享 `op_native_worker_drain(name)`（不可逆停单并排空至线程退出）与 `op_native_worker_stats(name)`。
+- **12 字节小端 v2 二进制帧（`BinaryFrameHeader`）**：
+  - 布局：`[version: u16 LE (=2)][flags: u16 LE (0=request, 1=response)][op_id: u32 LE][payload_bytes: u32 LE][payload: payload_bytes B]`。
+  - 解码器（`decode_frame` / `BinaryFrameReader`）强制校验版本号、请求/响应方向、`op_id` 匹配、乘法溢出与精确字节长度（拒绝截断或尾随字节）。
+  - **22 字节黄金向量**（`opId = 7`、`count = 2`、`data = [0xAA, 0xBB]`）：
+    ```text
+    02 00 00 00 07 00 00 00 0A 00 00 00 02 00 00 00 02 00 00 00 AA BB
+    ```
+- **三态撤单语义（`CancelAck`）**：
+  - `Removed`（`"removed"`）：目标任务尚在 FIFO 队列中（`Queued`）；在队列锁内摘链并结算槽位，锁外立即释放输入载荷与输入字节租约，**零执行**计算闭包并向等待者返回 `[CANCELLED]`。
+  - `Requested`（`"requested"`）：目标任务已在 Worker 线程执行（`Running`）；仅置位共享协作取消标志（`WorkerContext::is_cancelled()`），业务计算在安全检查点检测到后可返回 `WorkerErrorCode::Cancelled`；宿主不强制杀线程。
+  - `TooLate`（`"tooLate"`）：槽位已空闲/退役、已完成结算，或 `hostInstanceId`/`workerId`/`slotGeneration` 不匹配。
+- **两级 RAII 预算与精确 per-worker 交付释放**：
+  - 进程级默认共享预算 `ProcessBudgetConfig`：`max_in_flight_bytes = 64 MiB`、`max_pending_deliveries = 16384`（每条待交付结果另计 `DELIVERY_FIXED_OVERHEAD_BYTES = 64` 字节）；同时受各 Worker 自身 `max_in_flight_bytes` 与 `max_pending_deliveries` 约束。
+  - **输入预留**：V8 线程先校验长度并预留输入字节租约再复制字节；计算闭包消费完输入后立即释放输入租约（排队撤单则在摘链后锁外释放）。
+  - **输出先预留后收缩**：运行计算闭包前先按 `max_output_bytes` 预留输出峰值额度（`try_reserve_output`）；若剩余预算不足，计算闭包**不会被调用**并直接返回 `[OUTPUT_TOO_LARGE]`。计算返回合法响应帧后立即调用 `OutputByteLease::shrink_to(output.len())` 退还差额；计算出错、超限或 panic 时由 RAII 立即归还全部预留。
+  - **精确 per-worker 交付归还**：二进制结果经 `GuardedBinaryDelivery` 携带绑定具体 `worker_idx` 的 `DeliveredBudgetGuard`（内含 `DeliveryLease`、`OutputByteLease`、`UndeliveredToken`），字符串结果经 `GuardedTextDelivery` 携带 `UndeliveredToken`；两者均在 `ToV8::to_v8` 把值真正交付 V8 后（或运行时销毁 Drop 时）精确归还到原 Worker，消除了跨 Worker 交错完成时的 FIFO 配对错位。
+- **无重叠在途分项（`PendingWorkBreakdown`）与不可逆 `drain`**：
+  - `PendingWorkBreakdown` 严格拆分互斥的五项：`queued`（队列中）、`running`（执行中）、`awaiting_delivery`（已脱离计算槽但尚未交付 V8，由 `UndeliveredToken` RAII 计数）、`active_drains`（在途 `op_native_worker_drain`）与 `stopping_threads`（已关准入尚未退出的 OS 线程），不再对队列/交付重复计数。
+  - `drain` 不可逆：先 `stop_admission()`，再按先注册通知后判零的方式等待 `pending == 0` 并等待 OS 线程退出。`JobGuard` 与 `WorkerExitGuard` 保证即便发生二次 panic 退栈也能排空剩余队列（回报 `[WORKER_TERMINATED]`/`[COMPUTATION_PANICKED]`）并唤醒宿主，防止热更或停机死等。
 
 Runtime 拥有 worker 与在途计数；Hotfix 提交额外等待所有 Native 计算完成，停止时先关闭 Native 准入并继续驱动 Promise 直至排空。业务必须 await，不能用 detached Promise 绕过 Scene.Tasks；运行时计数仍覆盖请求超时后的计算。停机超时沿用宿主失败退出，不声称可以安全强制取消任意 Rust 函数。
 

@@ -24,7 +24,7 @@ Windows下如果codegen后突然出现大量CRLF/LF修改，或Rust构建在`lib
 
 ## 2. 先看一个完整 Handler
 
-打开 [C2G_PingHandler.ts](../../app/hotfix/mmorpg/gate/handlers/C2G_PingHandler.ts)。它是一个 Gate Session RPC：
+打开 [C2G_PingHandler.ts](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/src/hotfix/gate/handlers/C2G_PingHandler.ts)。它是一个 Gate Session RPC：
 
 ```ts
 @sessionRpcHandler(GateScene, GateProtocol.Ping)
@@ -53,7 +53,7 @@ const response = await gateClient.ping({});
 console.log(response.serverTime);
 ```
 
-`GateClient` 和 `gateClient.ping` 来自 [生成的 clients.ts](../../client_sdk/typescript/Generated/Model/demo/protocol/clients.ts)，连接建立方式见 [TypeScript SDK 说明](../../client_sdk/typescript/README.md)。生成文件禁止手改；协议或 Handler 变化后使用：
+`GateClient` 和 `gateClient.ping` 来自 [生成的 clients.ts](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/client_sdk/typescript/Generated/Model/demo/protocol/clients.ts)，连接建立方式见 [TypeScript SDK 说明](../../client_sdk/typescript/README.md)。生成文件禁止手改；协议或 Handler 变化后使用：
 
 ```powershell
 npm run codegen

@@ -29,6 +29,7 @@ const profiles = Object.freeze({
   check: [
     npmStep("verify:core-api"),
     npmStep("verify:runtime-contracts"),
+    npmStep("verify:doc-links"),
     npmStep("build"),
     npmStep("test:unit:typecheck"),
     npmStep("test:unit"),
@@ -39,7 +40,7 @@ const profiles = Object.freeze({
   quick: [
     ...[
       "codegen", "verify:codegen", "verify:comments", "verify:version",
-      "verify:dependency-policy", "verify:no-local-traces", "verify:hotfix-boundary",
+      "verify:dependency-policy", "verify:no-local-traces", "verify:doc-links", "verify:hotfix-boundary",
       "verify:runtime-contracts", "verify:domain-boundaries",
       "verify:design-rule-sync", "check:project",
       "test:protocol-locks", "check", "test:hotfix", "test:game-modules", "test:module-extensions",

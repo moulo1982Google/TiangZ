@@ -54,7 +54,7 @@ const dungeonInstanceId = created.instance.mapInstanceId;
 | 动态副本专用 | `[]`或省略 | `true` |
 | 混合承载 | `[1, 2]` | `true` |
 
-空载副本进程参考[`configs/local/cluster/dungeon-1.json`](../../configs/local/cluster/dungeon-1.json)：
+空载副本进程参考[`configs/local/cluster/dungeon-1.json`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/configs/local/cluster/dungeon-1.json)：
 
 ```json
 {
@@ -72,7 +72,7 @@ const dungeonInstanceId = created.instance.mapInstanceId;
 }
 ```
 
-稳定基础Scene集中写在[`cluster/known-scenes.json`](../../configs/local/cluster/known-scenes.json)。新增`dungeon_2`只需要新的进程身份、Scene名称和端口，不需要把它反向添加到Gate、Location或其他MapHost配置。MapInstance与玩家Location会携带经过校验的MapHost Endpoint；首次进图、断线重连、Actor消息、跨图传送和销毁都直接使用该动态路由。
+稳定基础Scene集中写在[`cluster/known-scenes.json`](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/configs/local/cluster/known-scenes.json)。新增`dungeon_2`只需要新的进程身份、Scene名称和端口，不需要把它反向添加到Gate、Location或其他MapHost配置。MapInstance与玩家Location会携带经过校验的MapHost Endpoint；首次进图、断线重连、Actor消息、跨图传送和销毁都直接使用该动态路由。
 
 ## 统一传送
 

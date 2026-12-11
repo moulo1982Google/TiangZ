@@ -267,6 +267,7 @@ Rust Core使用强类型`NativeDataObservabilityConfig`负责字段默认值、�
 | `staticMapIds` | `u32[]`? | 仅MapHost使用；启动时通过统一CreateMap创建的静态地图配置ID |
 | `acceptDynamicMaps` | bool? | 仅MapHost使用；是否注册到MapManager并接受动态实例，默认false |
 | `http` | object? | 可选的独立 HTTP 端口，请求进入本 Scene 的 `httpHandler`；不影响 `port` 上的游戏连接与内部通信，见下方“Scene HTTP 入口” |
+| `externalWireCodec` | object? | 可选的外部线协议编解码器冷配置，默认 `tiangz-v1`；仅允许外部连接，禁止在 `audience=inner` 配置非默认实现，详见[传输协议与 I/O Backend](transport-backend.md#端点级外部线协议编解码器externalwirecodec) |
 
 同一进程内 Scene name 和 endpoint 必须唯一。Inspector 和健康检查端口都不能与任何 Scene 端口或 HTTP 端口冲突。
 
@@ -377,6 +378,49 @@ Watcher在启动子进程前读取所有机器引用的Process配置，并全局
 `length` 不进入 TS。RPC 的 `rpcId/error/message` 属于 protobuf payload，不是公共帧头。普通 Message 不要求 `rpcId`。
 
 Outer TCP/WebSocket 只允许客户端消息号；Inner TCP 握手后只允许内部消息号。当前 Demo 的消息号范围由 proto 文件名起始 ID 和定义顺序生成。
+
+### Core 保留内部信封（`InternalFrameMsgCode`）
+
+业务 `.proto` 禁止占用以下 Core 保留消息号（定义于 `app/core/process/InternalFrameProtocol.ts` 与 `src/transport.rs`）：
+
+| 名称 | msgcode | 用途与固定头 |
+|---|---:|---|
+| `ResourceLease` | `29995` | 跨机资源租约版本化信封（v1 固定头 28 字节 + 4 段 UTF-8 身份字段 + 内嵌帧） |
+| `Trace` | `29996` | 分布式追踪上下文信封（固定头 27 字节：`msgcode 2 + traceId 16 + spanId 8 + flags 1`） |
+| `ActorLocationBatch` | `29997` | 单向 ActorLocation 批量转发信封（固定头 6 字节，每条目 20 字节头） |
+| `ActorLocation` | `29999` | 单帧 ActorLocation 路由信封（固定头 22 字节：`msgcode 2 + instanceId 8 + rpcId 4 + fenceToken 8`） |
+
+#### `ResourceLease (29995)` v1 精确字节布局
+
+| 偏移 | 长度 | 类型与字节序 | 字段与校验约束 |
+|---|---:|---|---|
+| `0..2` | 2 | `u16 BE` | `msgCode = 29995` |
+| `2` | 1 | `u8` | `version = 1`（`RESOURCE_LEASE_ENVELOPE_VERSION`，其余版本拒绝） |
+| `3` | 1 | `u8` | `flags = 0`（非零拒绝） |
+| `4..12` | 8 | `u64 LE` | `authorityEra`（范围 `1..=i64::MAX`） |
+| `12..20` | 8 | `u64 LE` | `epoch`（范围 `1..=i64::MAX`） |
+| `20..22` | 2 | `u16 BE` | `tenantIdLength`（`1..=64` 字节） |
+| `22..24` | 2 | `u16 BE` | `resourceTypeLength`（`1..=128` 字节） |
+| `24..26` | 2 | `u16 BE` | `resourceIdLength`（`1..=256` 字节） |
+| `26..28` | 2 | `u16 BE` | `ownerInstanceLength`（`1..=256` 字节） |
+| `28..payloadOffset` | 变长 | UTF-8 | 依次存放 `tenantId`、`resourceType`、`resourceId`、`ownerInstance`（均不可为空、不可纯空白、不可含 `\0`） |
+| `payloadOffset..` | `>= 2` | 内嵌帧 | 原始内部帧（整帧总长上限 `1 MiB` / `MAX_SCENE_FRAME_LEN`） |
+
+- **嵌套与 Inner TCP 解包约束**：外层装饰信封最多叠放 **2 层**（`MAX_INNER_ENVELOPE_LAYERS = 2`），允许 `Trace (29996)` 与 `ResourceLease (29995)` 按任意顺序组合；单帧内禁止重复嵌套 `ResourceLease`（单层守卫 `seen_resource_lease`）或重复嵌套 `Trace`。Rust Inner TCP（`src/transport.rs` 的 `unwrap_resource_lease_envelope` / `extract_rpc_id` / `metric_msgcode`）在多路复用关联与指标采样前自动校验并剥离 `ResourceLease`/`Trace`，保留内层 `ActorLocation (29999)` 或业务 protobuf 字段 90 `rpcId` 路由。
+
+### 系统错误码（`SystemErrCode`）
+
+系统错误码位于 `< 10000` 区间（定义于 `app/core/protocol/SystemErrCode.ts`），业务错误码从 `10000` 起分配：
+
+| 错误码 | 枚举名 | 语义 |
+|---:|---|---|
+| `0` | `Success` | 成功 |
+| `1001`–`1010` | `MalformedFrame`..`RpcIdMismatch` | 帧格式、未知消息号、未注册 Handler、编解码失败、Handler 异常、Scene 路由或 `rpcId` 校验失败 |
+| `1011` | `SceneOverloaded` | Scene/Actor/Process 准入、Host 事件预算或 Spawn 配额过载 |
+| `1012`–`1016` | `ActorLocationNotFound`..`LocationUnavailable` | ActorLocation 路由、Session、迁移中或 Location 目录冲突/不可用 |
+| `1017` | `ActorLocationFenceRejected` | 单实体 ActorLocation fencing token 过期拒绝 |
+| `1018` | `ResourceLeaseFenceRejected` | 跨机资源租约代次校验失败：旧 `authorityEra`、旧 `epoch`、同代 `ownerInstance` 冲突、试图回退本地单调下界，或启用 `requireInstalledFloor: true` 时缺失下界 |
+| `1019` | `CapabilityUnsupported` | 目标节点或 Gate 未声明所需运行时能力（如 `resourceLeaseFenceV1`），拒绝承接受保护资源或处理 `29995` 帧，严禁静默降级 |
 
 ## 业务代码扫描
 

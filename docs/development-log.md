@@ -1,5 +1,8 @@
 # TiangZ 开发日志
 
+> [!NOTE]
+> **历史归档提示**：本时间线日志在 `2026-09-28`（`0.6.3`）后已停止更新。后续版本发布记录见 [CHANGELOG.md](../CHANGELOG.md)，最新架构事实与演进记录见 [AI 项目上下文](ai/project-context.md) 与 [AI 业务开发手册](ai/business-development-manual.md)。
+
 本文记录已经发生的工程变更、验证结果和当时的取舍。未来计划仍以 [路线图](roadmap.md) 为准，稳定架构约束以 [AI 项目上下文](ai/project-context.md) 和 [AI 业务开发手册](ai/business-development-manual.md) 为准。
 
 2026-09-15：模块化分支及后续通用能力整合回主线，范围和验收见[整合记录](design/mainline-integration-20260915.md)。下文早期 v1 的“尚未装配模块自有 proto/Native”等描述是历史状态；当前能力以[外置模块说明](design/external-game-modules.md)为准。
@@ -1030,11 +1033,11 @@ Native 数据布局微基准：50,000 Unit、每 Unit 10 Item、Release 构建�
 
 3000 玩家稳态复核中，帧尾 scratch 容量约 0.2MiB，正式窗口 `scratch grows/s` 为 0；进程启动后的累计扩容发生在容量爬升阶段。
 
-详细结果见：
+详细结果见历史归档提交：
 
-- [Native 数据布局最新报告](../perf/results/native_storage_latest.md)
-- [Map 容量最新报告](../perf/results/map_capacity_latest.md)
-- [Map 容量测试说明](../perf/map_capacity/README.md)
+- [Native 数据布局最新报告（归档提交）](https://github.com/moulo1982Google/TiangZ/blob/a1fc3b2d9fb1fd7d4f0fdd04124867d2e0329d6f/perf/results/native_storage_latest.md)
+- [Map 容量最新报告（归档提交）](https://github.com/moulo1982Google/TiangZ/blob/a1fc3b2d9fb1fd7d4f0fdd04124867d2e0329d6f/perf/results/map_capacity_latest.md)
+- [Map 容量测试说明（归档提交）](https://github.com/moulo1982Google/TiangZ/blob/a1fc3b2d9fb1fd7d4f0fdd04124867d2e0329d6f/perf/map_capacity/README.md)
 
 ### 设计决定
 

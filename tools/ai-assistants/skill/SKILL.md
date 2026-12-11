@@ -13,7 +13,7 @@ Use this skill when working in the related but independent repositories:
 
 The existing repositories are the source of truth. Do not copy their large manuals into this skill; read the relevant files in place.
 
-Before implementation or review, read [portable development constraints](references/development-contract.md). This bundled reference is generated from the engine's docs/ai/skill-development-contract.md; when working against a different checkout, compare against that checkout's current rules. Locate the repositories by their manifests and AGENTS.md rather than assuming a machine-specific absolute path. A missing referenced repository is a limitation to report, not permission to invent APIs.
+Before implementation or review, read [portable development constraints](../../../docs/ai/skill-development-contract.md). This bundled reference is generated from the engine's docs/ai/skill-development-contract.md; when working against a different checkout, compare against that checkout's current rules. Locate the repositories by their manifests and AGENTS.md rather than assuming a machine-specific absolute path. A missing referenced repository is a limitation to report, not permission to invent APIs.
 
 ## Before changing anything
 
@@ -67,7 +67,7 @@ Read only the additional source material relevant to the request:
 - After merging protocol changes, check the final merged tree even when Git reports no conflict. Use the declared host's protocol generator in check mode and the project's declared SDK/config synchronization checks. Do not silently reassign published opcodes or hand-edit generated files.
 - A no-change operation still has an identity: resolve pending work first, then honor its fingerprint and historical receipt contract. Decide whether that operation needs a durable receipt; do not force every no-op to write a record.
 - Adding a persistence domain requires explicit load/codec/validation/plan/write/receipt/restore/view/side-effect coverage. Reuse the game's existing transaction path; a complete registry does not prove its economic rules.
-- Cross-end prediction and target-client changes need shared parameters and evidence from the actual target execution. Source tests and successful compilation alone do not verify client behavior. Read the relevant [development scenarios](references/development-contract.md) before claiming that layer passed.
+- Cross-end prediction and target-client changes need shared parameters and evidence from the actual target execution. Source tests and successful compilation alone do not verify client behavior. Read the relevant [development scenarios](../../../docs/ai/skill-development-contract.md) before claiming that layer passed.
 
 - Remote transport deadlines start when HostSceneTransport accepts an encoded frame. Use the shared monotonic millisecond clock and carry the batch sample plus remaining time across packing, native copying, queuing and transport. Preserve wire integer conversion and shared admission. Expire unstarted calls/sends without waiting for network slots; host sleeps do not occupy those slots. Late or invalid frames must not damage other accepted work. Native execution keeps the original deadline, and physical transport retains ownership until it settles. Completion backpressure and a busy JS thread can delay notification; timeout is not peer cancellation or a strict real-time response guarantee. The internal clock and host sleep are not gameplay timers; rebuild and restart when changing this bridge.
 

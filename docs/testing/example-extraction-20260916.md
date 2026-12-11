@@ -36,7 +36,7 @@ MMORPG 原始 `opcode.lock.json` 与 `schema.lock.json` 和迁移前备份逐字
 
 ## 使用入口
 
-示例从 [Examples README](../../../TiangZ-Examples/README.md) 开始；模块内手写物与生成物见 [MMORPG README](../../../TiangZ-Examples/modules/mmorpg/README.md)。主工程命令见 [命令参考](../reference/commands.md)。
+示例从 [Examples README](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/README.md) 开始；模块内手写物与生成物见 [MMORPG README](https://github.com/moulo1982Google/TiangZ-Examples/blob/8610c231517f322dad818961c79348ffdd672f16/modules/mmorpg/README.md)。主工程命令见 [命令参考](../reference/commands.md)。
 
 本地插件安装包在 `tiangz-developer-tools/dist/tiangz-developer-tools-0.15.2.vsix`。VS Code 需要执行一次 **Developer: Reload Window**。引擎本地开发依赖也已连接到修改后的插件；尚未发布新的远端插件版本，干净克隆不能假定旧远端依赖已包含本次修复。
 

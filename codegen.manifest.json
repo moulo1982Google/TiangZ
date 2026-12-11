@@ -82,7 +82,7 @@
     "native-data": {
       "command": "npm run codegen:native-data",
       "contentInputs": {
-        "package.json": "561bdd37b507ff303bcc2a00c1aaacb5626181921a110e89ebe431ce1320f23f",
+        "package.json": "68d830d9478dd02c3dbad659b0b22d3471827ef8b9211004d5f50fcd7763d092",
         "tools/codegen_manifest.mjs": "3821d68ef1d1dda4b989134be4c4db98b41bb4be267519e1fa880606c77c07d1",
         "tools/codegen_native_data.mjs": "267f844863431b362f7c8aa74d52029171d49e5d8fbc0cf55a4468f16dd5dc6e"
       },

@@ -4,7 +4,7 @@
 
 ## 固定边界
 
-2026-09-17 恢复安全补充：DBProxy配置`storage.authoritativeReadNamespaces: ["player"]`使角色恢复读取PG已提交快照，保活原Actor仍复用内存。最终下线仍等待SaveMulti确认，不改为Enqueue；所有DBProxy候选必须升级并一致配置，未配置仍走旧缓存语义。方法与验收范围见[权威恢复读取](../../../TiangZ-DBProxy/docs/authoritative-recovery-reads.md)。
+2026-09-17 恢复安全补充：DBProxy配置`storage.authoritativeReadNamespaces: ["player"]`使角色恢复读取PG已提交快照，保活原Actor仍复用内存。最终下线仍等待SaveMulti确认，不改为Enqueue；所有DBProxy候选必须升级并一致配置，未配置仍走旧缓存语义。方法与验收范围见[权威恢复读取](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/docs/authoritative-recovery-reads.md)。
 
 ```text
 MapHostScene

@@ -19,7 +19,7 @@ npm run smoke
 
 ## 看代码
 
-先看 [模块结构](modules/starter/README.md)，再看 [Rust 手写与生成边界](modules/starter/RUST.md)。`npm run inspect` 提供 TS 结构导航。
+先看模块结构（`modules/starter/README.md`），再看 Rust 手写与生成边界（`modules/starter/RUST.md`）。`npm run inspect` 提供 TS 结构导航。
 
 手写入口是模块内 `src/model`、`src/hotfix`、`native/Example.native`、`rust/src/native_data.rs`；所有 `generated` 目录由正式工具生成，不手改。`CounterComponentSystem.Increment()` 调用 `NativeExample.Add()`，最终进入 Rust `op_native_add()`。
 
