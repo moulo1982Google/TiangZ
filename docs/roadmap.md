@@ -2,7 +2,7 @@
 
 ## 0.7：可靠性、通用边界与开发工具
 
-状态：设计稿待评审，尚未完成实现和验收。完整范围、依据、验收矩阵和提交顺序以 [TiangZ 0.7 设计稿](design/v0.7-design.md) 为准。
+状态：设计稿待评审，尚未完成实现和验收。完整范围、依据、验收矩阵和提交顺序以 [TiangZ 0.7 设计稿](history/v0.7/v0.7-design.md) 为准。
 
 - P0：四项已复现的 Timer/RPC/Auto 握手问题，网络资源预算、慢连接与 listener 生命周期，以及 DBProxy 多租户共享配置修复。
 - P1：通用 Actor 寻址与 MMORPG 策略分层、地图部署配置迁移、现有静态规则覆盖和克制拆分；保留单 V8、ordered mailbox、稳定 Model 与 Hotfix/配置配对发布。

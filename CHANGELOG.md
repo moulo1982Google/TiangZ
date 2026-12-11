@@ -66,7 +66,7 @@
 
 ### 遗留
 
-- `dependency-audit` 为红（main 自 2026-11-16 起即如此）：`quinn-proto` 0.11.18、`quinn-udp` 0.5.15、`url` 2.5.8 有新的 RustSec 公告。本版不改 `Cargo.lock`，补丁（试算只改这三个包与 `form_urlencoded`，均为同次版本内升级）留到 0.7.11，详见 RELEASE-v0.7.10.md。
+- `dependency-audit` 为红（main 自 2026-11-16 起即如此）：`quinn-proto` 0.11.18、`quinn-udp` 0.5.15、`url` 2.5.8 有新的 RustSec 公告。本版不改 `Cargo.lock`，补丁（试算只改这三个包与 `form_urlencoded`，均为同次版本内升级）留到 0.7.11，详见 docs/releases/RELEASE-v0.7.10.md。
 
 ### 修正
 
@@ -121,7 +121,7 @@
 
 ### 依赖
 
-- **DBProxy `v0.7.3`。** 宿主内置的 Rust 客户端（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK `@tiangz/dbproxy-sdk` 都改为固定 `v0.7.3`。新增错误码 `DbProxyErrorCode.OperationExpired`（2007）：多记录事务回执超过服务端保留期（`storage.operationReceiptRetentionDays`，默认 30 天）被回收后，再查询或用原操作号提交得到它，表示结果未知、不能当成没执行过。宿主把错误码原值传给 TypeScript，因此业务现在能直接区分它；旧宿主收到的是 `Internal`。协议、读写语义与其他 SDK 接口不变；DBProxy 服务端 0.7.3 仍接受 0.7.0 客户端，服务端与宿主可以分别升级。服务端升级规则（同库实例一起升级、退休执行后不能回滚）见 DBProxy 的 `RELEASE-v0.7.3.md`。
+- **DBProxy `v0.7.3`。** 宿主内置的 Rust 客户端（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK `@tiangz/dbproxy-sdk` 都改为固定 `v0.7.3`。新增错误码 `DbProxyErrorCode.OperationExpired`（2007）：多记录事务回执超过服务端保留期（`storage.operationReceiptRetentionDays`，默认 30 天）被回收后，再查询或用原操作号提交得到它，表示结果未知、不能当成没执行过。宿主把错误码原值传给 TypeScript，因此业务现在能直接区分它；旧宿主收到的是 `Internal`。协议、读写语义与其他 SDK 接口不变；DBProxy 服务端 0.7.3 仍接受 0.7.0 客户端，服务端与宿主可以分别升级。服务端升级规则（同库实例一起升级、退休执行后不能回滚）见 DBProxy 的 `docs/releases/RELEASE-v0.7.3.md`。
 - **rustls 0.23.45 → 0.23.46（安全补丁）。** 修复 RUSTSEC-2026-0346（客户端会话值的 `Debug` 输出泄露 TLS 密钥）、0347、0348、0349；锁文件只改这一个包。
 
 ### 修正
@@ -231,7 +231,7 @@
 
 - Rust：配置校验（端口冲突、上限、跨域来源、未知字段）、回复校验（状态码、宿主管理的头、大小）、真实 HTTP 转发与回复、401/413/预检/跨域来源拒绝、令牌头不转发、超时 504 与迟到回复丢弃、令牌变量缺失拒绝启动；TS：请求解码、路由注册校验、同步与异步 Handler 经 ordered mailbox 顺序执行、404/405/400/403/500 映射；`test:module-host --runtime` 在真实进程中验证 200、401、404、405 与令牌不可见。
 
-- 0.7 集成复测：Windows 默认功能集 full 9/9、quick 35/35、TS 234 项、Rust 全目标 284 项通过；新增读体超时、执行许可保留、入站预算、监听监督和停机回收覆盖。初次夹具编译失败及复测证据见 `RELEASE-v0.7.0-rc1.md`。
+- 0.7 集成复测：Windows 默认功能集 full 9/9、quick 35/35、TS 234 项、Rust 全目标 284 项通过；新增读体超时、执行许可保留、入站预算、监听监督和停机回收覆盖。初次夹具编译失败及复测证据见 `docs/releases/RELEASE-v0.7.0-rc1.md`。
 
 ### 未包含：异步结果唤醒
 

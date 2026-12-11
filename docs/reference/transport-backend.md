@@ -2,13 +2,13 @@
 
 ## 边界
 
-0.7 Host 事件另设跨批次驻留准入：帧和远程 call/sleep 完成共用 512 MiB，每项 payload + 128 字节；call 在执行前按既有最大回复 1 MiB 预留，完成后只缩减，无法预留的整批在执行前 1011。小视图保留整块时守卫继续跟随，包含 Native 完成与待 GC 存储。Disconnect 单独 65536 项（保守成本 8 MiB），不与回复竞争；Shutdown 不占额度。`tiangz_host_event_buffer_{reserved_bytes,limit_bytes,rejections_total}` 使用固定 kind=payload/disconnect，另有 Disconnect 等待计数。打包复制峰值、其他 op 与任意业务堆另计；Rust/Model 版本必须一起构建重启。详细范围与验证见[Host 事件预算](../design/v0.7-host-event-budget.md)。
+0.7 Host 事件另设跨批次驻留准入：帧和远程 call/sleep 完成共用 512 MiB，每项 payload + 128 字节；call 在执行前按既有最大回复 1 MiB 预留，完成后只缩减，无法预留的整批在执行前 1011。小视图保留整块时守卫继续跟随，包含 Native 完成与待 GC 存储。Disconnect 单独 65536 项（保守成本 8 MiB），不与回复竞争；Shutdown 不占额度。`tiangz_host_event_buffer_{reserved_bytes,limit_bytes,rejections_total}` 使用固定 kind=payload/disconnect，另有 Disconnect 等待计数。打包复制峰值、其他 op 与任意业务堆另计；Rust/Model 版本必须一起构建重启。详细范围与验证见[Host 事件预算](../history/v0.7/v0.7-host-event-budget.md)。
 
-0.7 新增 `tiangz_process_host_backing_store_{bytes,max_bytes,buffers,created_total}`，按固定 Process 标签观测已经交给 V8、最后 Native/V8 所有者尚未释放的原 Host 整块存储。小视图仍持有整批，GC 尚未回收也计入；包含帧/completion，但不含显式业务复制、其他 op、转换前 Vec、分配器或总堆。计数不在请求结束时提前清零，不因观测增加强制 GC 或容量拒绝；高水位不是限额，当前值也不是泄漏证明。实现/实际 V8 证据与后续硬额度边界见[Host backing store](../design/v0.7-host-backing-store.md)。
+0.7 新增 `tiangz_process_host_backing_store_{bytes,max_bytes,buffers,created_total}`，按固定 Process 标签观测已经交给 V8、最后 Native/V8 所有者尚未释放的原 Host 整块存储。小视图仍持有整批，GC 尚未回收也计入；包含帧/completion，但不含显式业务复制、其他 op、转换前 Vec、分配器或总堆。计数不在请求结束时提前清零，不因观测增加强制 GC 或容量拒绝；高水位不是限额，当前值也不是泄漏证明。实现/实际 V8 证据与后续硬额度边界见[Host backing store](../history/v0.7/v0.7-host-backing-store.md)。
 
-0.7 控制入站在 Process 全部 listener、Native 队列、Host 批次与 TS 之间共用 **65536** 个未开始名额。Inner RPC 满额返回既有 1011；Disconnect 等待留在原连接/Session 清理中并保留连接名额，实际开始或丢弃未执行节点才确认归还。搬入忙碌 Scene mailbox、Rust 出队或 V8 拷贝都不代表开始；Host completion/Shutdown 不占此额度，避免妨碍完成与释放。指标 `tiangz_control_ingress_{reserved,capacity,max_reserved,rejections_total,waits_total}` 只带固定 Process 标签。新增必需 Model 确认入口，部署须完整重建并重启；无新增配置或插件版本变更。该数量不包含已开始 Handler、普通数据与任意 TS 对象/字节，详见[所有权和验收](../design/v0.7-control-ingress.md)。
+0.7 控制入站在 Process 全部 listener、Native 队列、Host 批次与 TS 之间共用 **65536** 个未开始名额。Inner RPC 满额返回既有 1011；Disconnect 等待留在原连接/Session 清理中并保留连接名额，实际开始或丢弃未执行节点才确认归还。搬入忙碌 Scene mailbox、Rust 出队或 V8 拷贝都不代表开始；Host completion/Shutdown 不占此额度，避免妨碍完成与释放。指标 `tiangz_control_ingress_{reserved,capacity,max_reserved,rejections_total,waits_total}` 只带固定 Process 标签。新增必需 Model 确认入口，部署须完整重建并重启；无新增配置或插件版本变更。该数量不包含已开始 Handler、普通数据与任意 TS 对象/字节，详见[所有权和验收](../history/v0.7/v0.7-control-ingress.md)。
 
-0.7 Rust→V8 packed event 单批另限 64 MiB（含 4 字节数量与每条 13 字节头），普通 Update 和停机 completion 路径共用。满批执行 Update 后再继续，无新增配置字段。两条接收通道各可保留一个队首事件，保持原字节守卫与 FIFO；物理 mpsc 槽位外最多另有两条，控制通知不被暂存数据挡住。拆批不截断 payload、不产生业务过载；无法放入空批的异常内部事件复制前明确失败。其指标为 `tiangz_process_host_event_batch_{limit_bytes,max_bytes,splits_total}`，不能当作 V8/TS 存活副本或进程内存总量，见[批次契约](../design/v0.7-host-event-batches.md)。
+0.7 Rust→V8 packed event 单批另限 64 MiB（含 4 字节数量与每条 13 字节头），普通 Update 和停机 completion 路径共用。满批执行 Update 后再继续，无新增配置字段。两条接收通道各可保留一个队首事件，保持原字节守卫与 FIFO；物理 mpsc 槽位外最多另有两条，控制通知不被暂存数据挡住。拆批不截断 payload、不产生业务过载；无法放入空批的异常内部事件复制前明确失败。其指标为 `tiangz_process_host_event_batch_{limit_bytes,max_bytes,splits_total}`，不能当作 V8/TS 存活副本或进程内存总量，见[批次契约](../history/v0.7/v0.7-host-event-batches.md)。
 
 0.7 准入修正：`inner` 只接受通过凭据认证的内部 TCP，`outer` 只接受外部连接，`mixed` 允许两者。TCP/Auto 在 writer 注册前执行该规则；WebSocket 在 HTTP Upgrade 前检查外部准入。内部身份和内部 msgcode 校验继续生效。WebSocket 解码器的单帧、分片消息均限制为既有 1 MiB，避免接收超大载荷后才检查逻辑帧。
 
@@ -47,9 +47,9 @@
 
 ## 配置
 
-0.7 的 `maxKcpBufferedBytes` 为全部 KCP listener 的独立共享保守额度，默认 64 MiB，整数 1..1073741824，每 Session 另限 4 MiB。覆盖 C 控制块/MTU 工作区、收发与未确认段、保留 ACK 数组、尚未释放的输出 Bytes；创建、输入、发送与输出复制前准入，并覆盖 ACK 连续扩容的瞬时峰值。纯 ACK 在额度满时仍可释放已确认数据，复合 PUSH 包保守预留。超过协定 MSS 的输入拒绝；额度不足/发送失败/输出回调失败只终结对应 Session，不能静默丢弃可靠数据或停止共享 listener。固定 `kind="kcp"` 指标属于同一 buffer 指标族，共享额度拒绝与单 Session 限额日志区分。接收和 UDP 封包副本、Rust 容器容量、allocator 元数据、系统/V8 不计在内，不能当作 RSS 上限。Rust KcpSession.update 现返回 Result、take_output 返回持有预算的 Bytes；握手/线协议保持。详见[KCP 预算](../design/v0.7-kcp-buffers.md)。
+0.7 的 `maxKcpBufferedBytes` 为全部 KCP listener 的独立共享保守额度，默认 64 MiB，整数 1..1073741824，每 Session 另限 4 MiB。覆盖 C 控制块/MTU 工作区、收发与未确认段、保留 ACK 数组、尚未释放的输出 Bytes；创建、输入、发送与输出复制前准入，并覆盖 ACK 连续扩容的瞬时峰值。纯 ACK 在额度满时仍可释放已确认数据，复合 PUSH 包保守预留。超过协定 MSS 的输入拒绝；额度不足/发送失败/输出回调失败只终结对应 Session，不能静默丢弃可靠数据或停止共享 listener。固定 `kind="kcp"` 指标属于同一 buffer 指标族，共享额度拒绝与单 Session 限额日志区分。接收和 UDP 封包副本、Rust 容器容量、allocator 元数据、系统/V8 不计在内，不能当作 RSS 上限。Rust KcpSession.update 现返回 Result、take_output 返回持有预算的 Bytes；握手/线协议保持。详见[KCP 预算](../history/v0.7/v0.7-kcp-buffers.md)。
 
-0.7 的 `process.network.maxIngressBufferedBytes` 独立限制 Rust Process 已解码帧，默认 67108864，整数 1..1073741824。TCP/WS/io-uring/KCP 共用，包含 Inner RPC 控制帧；首次入队前无等待预留，原 Bytes 移交不复制，等待帧数空位/出队/热更延后仍占额度，直到最后引用释放。额度满时 Inner RPC 保持原 rpcId 返回既有目标入口过载，外部/单向来源按接收错误关闭连接或 Session；Disconnect、Shutdown、Host completion 不占本项帧额度。指标复用 `tiangz_transport_buffer_bytes/limit_bytes/rejections_total`，固定 `kind="ingress"`，不算慢客户端。此处是逻辑帧字节，未包括解码器、Host 打包副本、V8/TS mailbox、completion 响应、KCP 内部或系统缓冲；契约与测试范围见[入站预算](../design/v0.7-ingress-buffers.md)。
+0.7 的 `process.network.maxIngressBufferedBytes` 独立限制 Rust Process 已解码帧，默认 67108864，整数 1..1073741824。TCP/WS/io-uring/KCP 共用，包含 Inner RPC 控制帧；首次入队前无等待预留，原 Bytes 移交不复制，等待帧数空位/出队/热更延后仍占额度，直到最后引用释放。额度满时 Inner RPC 保持原 rpcId 返回既有目标入口过载，外部/单向来源按接收错误关闭连接或 Session；Disconnect、Shutdown、Host completion 不占本项帧额度。指标复用 `tiangz_transport_buffer_bytes/limit_bytes/rejections_total`，固定 `kind="ingress"`，不算慢客户端。此处是逻辑帧字节，未包括解码器、Host 打包副本、V8/TS mailbox、completion 响应、KCP 内部或系统缓冲；契约与测试范围见[入站预算](../history/v0.7/v0.7-ingress-buffers.md)。
 
 默认配置无需修改，仍然使用 epoll 和协议自动探测：
 

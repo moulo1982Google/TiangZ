@@ -42,7 +42,7 @@ Runtime 拥有 worker 与在途计数；Hotfix 提交额外等待所有 Native �
 
 每个 worker 是 Process 级资源；多个 Scene 共用同名 worker 时也共用容量与不可逆 drain，业务必须明确唯一所有者。交付计数依赖 Deno op metrics 的 V8 交付事件，Rust Future 完成不能释放屏障；宿主泵与微任务检查点后才允许提交。
 
-下段验证属于0.6.5上游提交的历史证据，不证明整合后的0.7制品已通过。0.7保留拆分后的Process、健康指标与连接RAII边界，独立验证结果见[源码对齐](v0.7-merge-0.6.5.md)。
+下段验证属于0.6.5上游提交的历史证据，不证明整合后的0.7制品已通过。0.7保留拆分后的Process、健康指标与连接RAII边界，独立验证结果见[源码对齐](../history/v0.7/v0.7-merge-0.6.5.md)。
 
 已验证：交付修复后的 `npm run verify:release` 完整矩阵 8/8（quick 32/32），Rust 123/123；另跑新加入矩阵的 `node tools/native_worker_lifecycle_self_test.mjs`，真实进程的活跃 worker 阻止 Hotfix 提交，释放后完成；停机先完成已接收计算再退出，worker-only 模块也真实编译通过。真实游戏单进程 8 份冻结报告、8 个并发计算、其他 Scene RPC、业务 drain/stop 和 Process 正常退出通过。提交 528203f 的 Windows/Linux verify（含新增生命周期用例和发布打包）、starter、security 均通过，CI 证据见 native-workers-ci.json；发布元数据只更新文档。没有运行容量长稳，不将这些测试称为生产吞吐验证。
 

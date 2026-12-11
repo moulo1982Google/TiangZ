@@ -1,4 +1,4 @@
-> 本轮发布：`v0.7.15`（2026-12-08）：将固定依赖的 `TiangZ-DBProxy` Rust 客户端三包（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK（`@tiangz/dbproxy-sdk`）从 `v0.7.7` 升级到 `v0.7.8`（`0e168f8`），并同步将主仓库 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级到 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告。wire 协议、协议指纹、`app/core/public-api.lock.json`（212 个导出）与游戏客户端 SDK 保持不变；宿主二进制与启动包须重建并重启 Process。见 [RELEASE-v0.7.15.md](RELEASE-v0.7.15.md)。
+> 本轮发布：`v0.7.15`（2026-12-08）：将固定依赖的 `TiangZ-DBProxy` Rust 客户端三包（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK（`@tiangz/dbproxy-sdk`）从 `v0.7.7` 升级到 `v0.7.8`（`0e168f8`），并同步将主仓库 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级到 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告。wire 协议、协议指纹、`app/core/public-api.lock.json`（212 个导出）与游戏客户端 SDK 保持不变；宿主二进制与启动包须重建并重启 Process。见 [RELEASE-v0.7.15.md](docs/releases/RELEASE-v0.7.15.md)。
 
 # TiangZ
 [![verify](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml)
@@ -52,7 +52,7 @@ agy plugin install https://github.com/moulo1982Google/TiangZ-AI-Plugins/tree/mai
 
 一个 OS Process 只有一个 V8 和一条 TS 业务线程；它可以承载多个 Scene。玩家等 Actor 通过 InstanceId 定位并进入 mailbox，不通过遍历地图寻找。Model 定义稳定类型和状态，Hotfix 实现行为；Model、协议和 Native 变化需要重建并重启。
 
-模块可通过 `native.workers` 声明专用 Rust 计算线程，提供有界字符串输入/输出和 Promise facade。它是 Process 级资源，多个 Scene 共用容量与不可逆 drain；热更和停机会等待已准入计算及 V8 结果交付。使用边界见 [Native worker](docs/design/native-workers.md)，0.6.5 与 0.7 的整合记录见 [源码对齐](docs/design/v0.7-merge-0.6.5.md)。
+模块可通过 `native.workers` 声明专用 Rust 计算线程，提供有界字符串输入/输出和 Promise facade。它是 Process 级资源，多个 Scene 共用容量与不可逆 drain；热更和停机会等待已准入计算及 V8 结果交付。使用边界见 [Native worker](docs/design/native-workers.md)，0.6.5 与 0.7 的整合记录见 [源码对齐](docs/history/v0.7/v0.7-merge-0.6.5.md)。
 
 ## 使用 MMORPG 示例
 
