@@ -31,8 +31,9 @@ interface TimerEntry {
   id: TimerId;
   dueTime: number;
   intervalMs: number;
-  callback: TimerCallback;
+  callback?: TimerCallback;
   onCancelled?: (context: TimerCancelledContext) => MaybePromise<void>;
+  heapIndex: number;
 }
 
 export class TimerSystem extends Singleton {
@@ -80,12 +81,13 @@ export class TimerSystem extends Singleton {
   }
 
   /**
-   * 立即把活动Timer标记为取消，并至多投递一次取消通知。
-   * 对Actor所有者而言，通知仍需经过其mailbox；立即指状态切换不等待原到期时间。
+   * 立即把活动Timer标记为取消、从最小堆物理摘除，并至多投递一次取消通知。
+   * 对Actor所有者而言，通知仍需经过其mailbox；立即指状态切换与堆摘除不等待原到期时间。
    *
-   * Immediately marks an active timer as cancelled and emits at most one
-   * cancellation notification. Actor-owned notifications still enter the
-   * mailbox; immediate refers to state transition rather than bypassing order.
+   * Immediately marks an active timer as cancelled, physically removes it from
+   * the min-heap, and emits at most one cancellation notification. Actor-owned
+   * notifications still enter the mailbox; immediate refers to state transition
+   * and heap removal rather than bypassing order.
    */
   Cancel(
     timerId: TimerId,
@@ -95,8 +97,15 @@ export class TimerSystem extends Singleton {
     const timer = this.timers.get(timerId);
     if (!timer) return false;
     this.timers.delete(timerId);
-    if (notify && timer.onCancelled) {
-      this.invokeCancellation(timer, reason);
+    if (timer.heapIndex >= 0) {
+      removeAt(this.heap, timer.heapIndex);
+    }
+    const id = timer.id;
+    const onCancelled = notify ? timer.onCancelled : undefined;
+    timer.callback = undefined;
+    timer.onCancelled = undefined;
+    if (onCancelled) {
+      this.invokeCancellation(id, onCancelled, reason);
     }
     return true;
   }
@@ -130,12 +139,18 @@ export class TimerSystem extends Singleton {
     for (const timer of due) {
       if (this.timers.get(timer.id) !== timer) continue;
 
+      const timerId = timer.id;
+      const callback = timer.callback;
       if (timer.intervalMs === 0) {
-        this.timers.delete(timer.id);
+        this.timers.delete(timerId);
+        timer.callback = undefined;
+        timer.onCancelled = undefined;
       }
-      this.invoke(timer);
+      if (callback) {
+        this.invoke(timerId, callback);
+      }
 
-      if (timer.intervalMs > 0 && this.timers.get(timer.id) === timer) {
+      if (timer.intervalMs > 0 && this.timers.get(timerId) === timer) {
         const missed = Math.floor(Math.max(0, now - timer.dueTime) / timer.intervalMs);
         timer.dueTime += (missed + 1) * timer.intervalMs;
         // 浮点减法可能把整周期低估为 8.999…；仍需保证下次触发严格晚于本轮。
@@ -147,6 +162,16 @@ export class TimerSystem extends Singleton {
   }
 
   protected override OnDestroy(): void {
+    for (const timer of this.timers.values()) {
+      timer.heapIndex = -1;
+      timer.callback = undefined;
+      timer.onCancelled = undefined;
+    }
+    for (const timer of this.heap) {
+      timer.heapIndex = -1;
+      timer.callback = undefined;
+      timer.onCancelled = undefined;
+    }
     this.timers.clear();
     this.heap.length = 0;
   }
@@ -168,32 +193,37 @@ export class TimerSystem extends Singleton {
       intervalMs,
       callback,
       onCancelled: options.onCancelled,
+      heapIndex: -1,
     };
     this.timers.set(timer.id, timer);
     this.push(timer);
     return timer.id;
   }
 
-  private invoke(timer: TimerEntry): void {
+  private invoke(timerId: TimerId, callback: TimerCallback): void {
     try {
-      const result = timer.callback();
+      const result = callback();
       if (isPromiseLike(result)) {
         this.inFlightCount++;
         void Promise.resolve(result).catch((error) => {
-          CoreLogger.error("async timer failed", { timerId: timer.id, error });
+          CoreLogger.error("async timer failed", { timerId, error });
         }).finally(() => {
           this.inFlightCount--;
         });
       }
     } catch (error) {
-      CoreLogger.error("timer failed", { timerId: timer.id, error });
+      CoreLogger.error("timer failed", { timerId, error });
     }
   }
 
-  private invokeCancellation(timer: TimerEntry, reason: TimerCancelReason): void {
+  private invokeCancellation(
+    timerId: TimerId,
+    onCancelled: NonNullable<TimerOptions["onCancelled"]>,
+    reason: TimerCancelReason,
+  ): void {
     try {
-      const result = timer.onCancelled?.({
-        timerId: timer.id,
+      const result = onCancelled({
+        timerId,
         reason,
         cancelledAt: TimeSystem.Instance.FrameTime,
       });
@@ -201,7 +231,7 @@ export class TimerSystem extends Singleton {
         this.inFlightCount++;
         void Promise.resolve(result).catch((error) => {
           CoreLogger.error("async timer cancellation failed", {
-            timerId: timer.id,
+            timerId,
             reason,
             error,
           });
@@ -211,7 +241,7 @@ export class TimerSystem extends Singleton {
       }
     } catch (error) {
       CoreLogger.error("timer cancellation failed", {
-        timerId: timer.id,
+        timerId,
         reason,
         error,
       });
@@ -219,37 +249,64 @@ export class TimerSystem extends Singleton {
   }
 
   private push(timer: TimerEntry): void {
-    let index = this.heap.length;
+    const index = this.heap.length;
     this.heap.push(timer);
-    while (index > 0) {
-      const parent = (index - 1) >>> 1;
-      if (this.heap[parent].dueTime <= timer.dueTime) break;
-      this.heap[index] = this.heap[parent];
-      index = parent;
-    }
-    this.heap[index] = timer;
+    siftUp(this.heap, index, timer);
   }
 
   private pop(): TimerEntry | undefined {
-    const first = this.heap[0];
-    const last = this.heap.pop();
-    if (!first || !last || this.heap.length === 0) return first;
-
-    let index = 0;
-    while (true) {
-      const left = index * 2 + 1;
-      if (left >= this.heap.length) break;
-      const right = left + 1;
-      const child = right < this.heap.length && this.heap[right].dueTime < this.heap[left].dueTime
-        ? right
-        : left;
-      if (this.heap[child].dueTime >= last.dueTime) break;
-      this.heap[index] = this.heap[child];
-      index = child;
-    }
-    this.heap[index] = last;
-    return first;
+    return removeAt(this.heap, 0);
   }
+}
+
+/** 从最小堆指定下标物理摘除节点并维护 heapIndex 不变式。 / Physically removes the node at index from the min-heap while preserving heapIndex invariants. */
+function removeAt(heap: TimerEntry[], index: number): TimerEntry | undefined {
+  if (index < 0 || index >= heap.length) return undefined;
+  const removed = heap[index];
+  const last = heap.pop()!;
+  removed.heapIndex = -1;
+  if (index === heap.length) return removed;
+
+  if (index > 0 && last.dueTime < heap[(index - 1) >>> 1].dueTime) {
+    siftUp(heap, index, last);
+  } else {
+    siftDown(heap, index, last);
+  }
+  return removed;
+}
+
+/** 将节点沿父链上浮至合法位置并同步更新移动节点的 heapIndex。 / Sifts a node up to restore min-heap order and keeps heapIndex updated for every moved node. */
+function siftUp(heap: TimerEntry[], index: number, timer: TimerEntry): void {
+  while (index > 0) {
+    const parentIndex = (index - 1) >>> 1;
+    const parent = heap[parentIndex];
+    if (parent.dueTime <= timer.dueTime) break;
+    heap[index] = parent;
+    parent.heapIndex = index;
+    index = parentIndex;
+  }
+  heap[index] = timer;
+  timer.heapIndex = index;
+}
+
+/** 将节点沿较小子链下沉至合法位置并同步更新移动节点的 heapIndex。 / Sifts a node down to restore min-heap order and keeps heapIndex updated for every moved node. */
+function siftDown(heap: TimerEntry[], index: number, timer: TimerEntry): void {
+  const length = heap.length;
+  while (true) {
+    const left = index * 2 + 1;
+    if (left >= length) break;
+    const right = left + 1;
+    const childIndex = right < length && heap[right].dueTime < heap[left].dueTime
+      ? right
+      : left;
+    const child = heap[childIndex];
+    if (child.dueTime >= timer.dueTime) break;
+    heap[index] = child;
+    child.heapIndex = index;
+    index = childIndex;
+  }
+  heap[index] = timer;
+  timer.heapIndex = index;
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
