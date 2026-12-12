@@ -24,7 +24,7 @@ for (const name of ["left", "right"]) {
   for (const folder of ["src/model", "src/hotfix", "native", "rust/src"]) await mkdir(path.join(directory, folder), { recursive: true });
   await writeFile(path.join(directory, "tiangz.module.json"), JSON.stringify({
     formatVersion: 1, id: `org.example.${name}`, version: "1.0.0",
-    engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" }, dependencies: [],
+    engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" }, dependencies: [],
     entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" },
     native: { source: "native", crate: "rust", crateName: `module_native_${name}`,
       generatedRust: "rust/src/generated", generatedTypeScript: "src/model/generated/native",
@@ -105,7 +105,7 @@ const workerV2Dir = path.join(modules, "worker_v2");
 for (const folder of ["src/model", "src/hotfix", "native", "rust/src"]) await mkdir(path.join(workerV2Dir, folder), { recursive: true });
 await writeFile(path.join(workerV2Dir, "tiangz.module.json"), JSON.stringify({
   formatVersion: 1, id: "org.example.worker-v2", version: "1.0.0",
-  engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" }, dependencies: [],
+  engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" }, dependencies: [],
   entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" },
   native: {
     source: "native", crate: "rust", crateName: "module_native_worker_v2",
@@ -234,7 +234,7 @@ assert.match(await readFile(path.join(workerV2Dir, "rust/src/generated/mod.rs"),
   for (const folder of ["src/model", "src/hotfix", "native", "rust/src"]) await mkdir(path.join(badMod, folder), { recursive: true });
   await writeFile(path.join(badMod, "tiangz.module.json"), JSON.stringify({
     formatVersion: 1, id: "org.example.bad-worker", version: "1.0.0",
-    engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" }, dependencies: [],
+    engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" }, dependencies: [],
     entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" },
     native: {
       source: "native", crate: "rust", crateName: "module_native_bad_worker",
@@ -270,7 +270,7 @@ assert.match(await readFile(path.join(workerV2Dir, "rust/src/generated/mod.rs"),
   ]) {
     await writeFile(path.join(badMod, "tiangz.module.json"), JSON.stringify({
       formatVersion: 1, id: "org.example.bad-budget", version: "1.0.0",
-      engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" }, dependencies: [],
+      engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" }, dependencies: [],
       entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" },
       native: {
         source: "native", crate: "rust", crateName: "bad_budget",
@@ -290,7 +290,7 @@ assert.match(await readFile(path.join(workerV2Dir, "rust/src/generated/mod.rs"),
   for (const folder of ["src/model", "src/hotfix", "native", "rust/src"]) await mkdir(path.join(mixedMod, folder), { recursive: true });
   await writeFile(path.join(mixedMod, "tiangz.module.json"), JSON.stringify({
     formatVersion: 1, id: "org.example.mixed", version: "1.0.0",
-    engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" }, dependencies: [],
+    engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" }, dependencies: [],
     entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" },
     native: {
       source: "native", crate: "rust", crateName: "module_native_mixed",

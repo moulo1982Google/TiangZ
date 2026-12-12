@@ -15,7 +15,7 @@ test("Git can merge unconflicting protocol locks into a collision; formal check 
     await writeFile(path.join(moduleRoot, "src/model/index.ts"), "export {};\n");
     await writeFile(path.join(moduleRoot, "src/hotfix/index.ts"), "export {};\n");
     await writeFile(path.join(moduleRoot, "tiangz.module.json"), JSON.stringify({ formatVersion: 1, id: "org.example.merge",
-      version: "1.0.0", engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" }, dependencies: [],
+      version: "1.0.0", engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" }, dependencies: [],
       entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" }, protocol: { source: "proto",
         opcodeLock: "proto/opcode.lock.json", schemaLock: "proto/schema.lock.json", serverOutput: "src/model/generated/protocol",
         typescriptOutput: "generated/typescript", generateGodot: false, godotOutput: "generated/godot", godotClassName: "MergeProto" } }));

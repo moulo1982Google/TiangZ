@@ -58,7 +58,7 @@
 
 ### 2.3 持久化边界与写法语义
 
-- 业务通过 Repository 与宿主绑定的 `@tiangz/dbproxy-sdk` 访问持久化，禁止直接连 Redis/PostgreSQL 或在 Component 内持有数据库客户端；`IsHostDbProxyAvailable` 仅说明宿主桥存在，不代表已配置或连通，持久模式须依据进程 `persistence.dbProxy` 配置，配置后故障必须暴露、严禁退回内存或重置资产。
+- 业务通过 Repository 与宿主绑定的 `@tiangz/dbproxy-sdk`（`v0.8.1`，替代未发布 `v0.8.0` 标签；迁移 `018`–`020` 无 DOWN 禁止直接降级回 `0.7.x`，开发库若应用过旧版 `018` 须清空重建）访问持久化，禁止直接连 Redis/PostgreSQL 或在 Component 内持有数据库客户端；`IsHostDbProxyAvailable` 仅说明宿主桥存在，不代表已配置或连通，持久模式须依据进程 `persistence.dbProxy` 配置，配置后故障必须暴露、严禁退回内存或重置资产。
 - 跨重启全局唯一持久 ID 须显式配置 `identity.allocation = "dbproxy"`（启动领取持久 CAS 号段，耗尽同步失败不降级）；跨重试与故障切换保持同一幂等号；多记录原子提交使用 `HostDbProxyRecords.CommitRecords` 或事务接口，超时不等于已回滚。
 
 ### 持久化写法标记（2026-09-19）
@@ -99,7 +99,7 @@
   - 所有读写 V8 线程局部实体存储的 Rust 同步 op 必须通过 `tiangz_transport::v8_thread_token::with_v8_op_token(&OpState, |token| ...)` 取得 `!Send + !Sync`、不变 `'op` 的 `V8ThreadToken<'op>`，并经 `V8ThreadLocalCell<T>` 访问（强制 `token.verify()`、检测同线程重入并按 `V8IsolateInstanceId` 隔离）。
   - 禁止在 Worker 线程绕过凭证直触 TLS（独立线程的原生 TLS 是空副本）；异步 Worker 计算结果回到 V8 线程写回权威实体前，必须经 `EntityWritebackGuard::new(handle_gen, biz_ver).verify(actual_gen, actual_ver)` 核对，显式处理 `HandleGenerationMismatch` 与 `BusinessVersionMismatch`；预检 isolate 不得与主 isolate 在同线程重叠。
 - **Native Worker v2 二进制 ABI（v0.8）**：
-  - 模块 `.native` 中使用 `worker <name> { @opId(N) op <fn>(...): <ret>; }` 声明二进制计算 op，宿主生成并绑定 `op_native_worker_submit_binary` / `op_native_worker_await_binary` / `op_native_worker_cancel_binary` / `op_native_worker_release_binary`（12B 小端 v2 帧头 / 22B 黄金向量）；旧字符串 `op_native_worker_call` 保持兼容。
+  - 模块 `.native` 中使用 `worker <name> { @opId(N) op <fn>(...): <ret>; }` 声明二进制计算 op（需 `@tiangz/native-language-core v0.18.0`），宿主生成并绑定 `op_native_worker_submit_binary` / `op_native_worker_await_binary` / `op_native_worker_cancel_binary` / `op_native_worker_release_binary`（12B 小端 v2 帧头 / 22B 黄金向量）；旧字符串 `op_native_worker_call` 保持兼容。
   - 撤单处理 `CancelAck` 三态：`Removed`（`"removed"`，排队中立即摘链、释放槽位与输入预算、零执行）、`Requested`（`"requested"`，执行中置位协作标志，计算闭包应在检查点轮询 `WorkerContext::is_cancelled()` 并返回 `WorkerErrorCode::Cancelled`）或 `TooLate`（`"tooLate"`）。
   - 预算与生命周期：执行前先按 `max_output_bytes` 预留输出额度并在合法输出后 `OutputByteLease::shrink_to` 退还差额；`GuardedBinaryDelivery` / `GuardedTextDelivery` 在 `ToV8` 交付瞬间按原 `worker_idx` 精准归还；`PendingWorkBreakdown`（配合 `UndeliveredToken`）无重叠计量在途工作。
   - Worker 是 Process 级共享资源，多个 Scene 共用容量与不可逆 `drain`（必须明确唯一所有者）；丢弃 Promise 不取消已准入计算，业务必须 `await`；热更屏障会等待计算与 V8 交付完成；清单、Rust 源码或 ABI 变动必须完整重建并重启 Process（详见 [模块 Native 专用计算线程](../design/native-workers.md)）。

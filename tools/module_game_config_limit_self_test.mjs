@@ -127,7 +127,7 @@ async function writeModule(target) {
     formatVersion: 1,
     id,
     version: "1.0.0",
-    engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" },
+    engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" },
     dependencies: [],
     capabilities: ["example.large"],
     entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" },

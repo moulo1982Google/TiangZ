@@ -70,7 +70,7 @@ async function createTempModule(hotfixSource: string): Promise<{
         id: "org.tiangz.test.private-hotfix",
         version: "1.0.0",
         description: "Temporary external module testing Hotfix ES #private member rejection.",
-        engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" },
+        engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" },
         dependencies: [],
         capabilities: ["test.private-hotfix"],
         entries: {

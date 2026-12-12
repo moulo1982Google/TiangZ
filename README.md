@@ -1,4 +1,4 @@
-> 本轮发布：`v0.7.15`（2026-12-08）：将固定依赖的 `TiangZ-DBProxy` Rust 客户端三包（`tiangz-dbproxy-client/core/protocol`）与 TypeScript SDK（`@tiangz/dbproxy-sdk`）从 `v0.7.7` 升级到 `v0.7.8`（`0e168f8`），并同步将主仓库 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级到 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告。wire 协议、协议指纹、`app/core/public-api.lock.json`（212 个导出）与游戏客户端 SDK 保持不变；宿主二进制与启动包须重建并重启 Process。见 [RELEASE-v0.7.15.md](docs/releases/RELEASE-v0.7.15.md)。
+> 本轮发布：`v0.8.0`（2026-12-11）：完整落地 v0.8 五大架构演进（Timer 物理堆摘除与在途排空、Native Worker v2 二进制 ABI / 三态撤单 / 两级 RAII 预算 / `V8ThreadToken<'op>`、Gate 端点级 `externalWireCodec` 4 种编解码器与 `outer/tcp` 增量分帧器、跨机资源租约栅栏 `ResourceLease (29995)` / Gate 下行就绪屏障 / 构造期只读 `EntrySceneOptions.runtimeCapabilities`、以及三步文档重组与 `verify:doc-links` 门禁），并将固定依赖升级至 `TiangZ-DBProxy v0.8.1`（`a4221f8`，替代未发布 GitHub Release 的 `v0.8.0` 标签）与 `@tiangz/native-language-core v0.18.0`（`0ebf292`）。Stable Core API（`app/core/public-api.lock.json`）扩展至 **236 个导出**（签名 `20a21ac5b59a`）；升级后须重建宿主二进制、重新生成启动包并重启 Process。见 [RELEASE-v0.8.0.md](docs/releases/RELEASE-v0.8.0.md)。
 
 # TiangZ
 [![verify](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml)
@@ -8,7 +8,7 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ?label=license)](LICENSE)
 
-TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.7.15`（2026-12-08 正式版）；上一正式版 `v0.6.5` 于 2026-09-30 发布。
+TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.8.0`（2026-12-11 正式版）；上一正式版 `v0.7.15` 于 2026-12-08 发布。
 
 MMORPG 不再是内置宿主：服务端模块、协议、配置、Native 游戏数据与六个客户端都在同级 TiangZ-Examples。TiangZ-ModuleGame 和 TiangZ-WoW335 显式依赖该 MMORPG 模块；SLG 不需要安装它。
 
@@ -52,7 +52,7 @@ agy plugin install https://github.com/moulo1982Google/TiangZ-AI-Plugins/tree/mai
 
 一个 OS Process 只有一个 V8 和一条 TS 业务线程；它可以承载多个 Scene。玩家等 Actor 通过 InstanceId 定位并进入 mailbox，不通过遍历地图寻找。Model 定义稳定类型和状态，Hotfix 实现行为；Model、协议和 Native 变化需要重建并重启。
 
-模块可通过 `native.workers` 声明专用 Rust 计算线程，提供有界字符串输入/输出和 Promise facade。它是 Process 级资源，多个 Scene 共用容量与不可逆 drain；热更和停机会等待已准入计算及 V8 结果交付。使用边界见 [Native worker](docs/design/native-workers.md)，0.6.5 与 0.7 的整合记录见 [源码对齐](docs/history/v0.7/v0.7-merge-0.6.5.md)。
+模块可通过 `native.workers` 声明专用 Rust 计算线程，提供有界字符串（v1）与二进制帧（v2，含三态撤单与两级 RAII 预算）输入/输出和 Promise facade。它是 Process 级资源，多个 Scene 共用容量与不可逆 drain；热更和停机会等待已准入计算及 V8 结果交付。使用边界见 [Native worker](docs/design/native-workers.md)，0.6.5 与 0.7 的整合记录见 [源码对齐](docs/history/v0.7/v0.7-merge-0.6.5.md)。
 
 ## 使用 MMORPG 示例
 
@@ -99,6 +99,6 @@ npm run test:game-project-dev
 - [业务开发手册](docs/ai/business-development-manual.md)
 - [版本记录](CHANGELOG.md)
 - [历史性能基线](PERFORMANCE.md)
-- [TiangZ-DBProxy](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.7.8/README.md)：独立通用持久化服务，不识别游戏规则
+- [TiangZ-DBProxy](https://github.com/moulo1982Google/TiangZ-DBProxy/blob/v0.8.1/README.md)：独立通用持久化服务，不识别游戏规则
 
 架构借鉴 ET 的 Scene/Actor/Entity/Component 模型与 Skynet 的消息隔离思想。采用 Apache-2.0 许可。

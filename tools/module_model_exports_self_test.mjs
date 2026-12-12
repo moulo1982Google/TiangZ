@@ -197,7 +197,7 @@ test("build and preflight share real cross-module Public API identities", async 
 /** 最小清单夹具只声明真实模块入口；校验来自真实 Core。 / Declare real module entries while leaving validation to real Core. */
 async function fixture(directory, id) {
   for (const folder of ["src/model", "src/hotfix"]) await mkdir(path.join(directory, folder), { recursive: true });
-  const manifest = { formatVersion: 1, id, version: "1.0.0", engine: { minVersion: "0.7.0", maxVersionExclusive: "0.8.0" },
+  const manifest = { formatVersion: 1, id, version: "1.0.0", engine: { minVersion: "0.8.0", maxVersionExclusive: "0.9.0" },
     dependencies: [], entries: { model: "src/model/index.ts", hotfix: "src/hotfix/index.ts" } };
   await writeFile(path.join(directory, "tiangz.module.json"), JSON.stringify(manifest));
   await writeFile(path.join(directory, "src/hotfix/index.ts"), "export {};\n");

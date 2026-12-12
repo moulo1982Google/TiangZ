@@ -2,9 +2,13 @@
 
 本目录收纳各版本的独立发行说明文档（按版本由新到旧排列）。完整变更摘要见 [CHANGELOG.md](../../CHANGELOG.md)，文档总索引见 [docs/README.md](../README.md)。
 
+## v0.8 系列
+
+- [v0.8.0](RELEASE-v0.8.0.md)（现行正式版）
+
 ## v0.7 系列
 
-- [v0.7.15](RELEASE-v0.7.15.md)（现行正式版）
+- [v0.7.15](RELEASE-v0.7.15.md)
 - [v0.7.14](RELEASE-v0.7.14.md)
 - [v0.7.13](RELEASE-v0.7.13.md)
 - [v0.7.12](RELEASE-v0.7.12.md)

@@ -1,5 +1,23 @@
 # 版本记录
 
+## 0.8.0 — 2026-12-11（正式版，标签 `v0.8.0`）
+
+相对 0.7.15：完整落地 v0.8 五大架构演进与三步文档重组及 `verify:doc-links` 静态门禁，固定依赖升级至 `TiangZ-DBProxy v0.8.1`（`a4221f8`，替代未发布 GitHub Release 的 `v0.8.0` 标签）与 `@tiangz/native-language-core v0.18.0`（`0ebf292`）。Stable Core API（`app/core/public-api.lock.json`）扩展至 **236 个导出**（签名 `20a21ac5b59a`）；宿主 `--version` 升至 `0.8.0`，升级后须重建宿主二进制、重新生成启动包并重启 Process。完整发行说明、DBProxy 迁移 `018`–`020` 不可逆回退限制与非阻断遗留清单见 [docs/releases/RELEASE-v0.8.0.md](docs/releases/RELEASE-v0.8.0.md)。
+
+### 核心演进
+
+- **TimerSystem 物理堆摘除与在途排空（`app/core/runtime/TimerSystem.ts`）：** `TimerEntry` 维护精确 `heapIndex`，`Cancel` 先删活动表并经 `removeAt` 物理摘除最小堆节点、清空 `callback`/`onCancelled` 引用再至多通知一次；`__update` 冻结到期快照并二次校验身份，修正重复定时器浮点边界；`InFlightCount` 计至回调与取消通知真实完成并阻塞 Hotfix 排空；`OnDestroy` 清理堆与表不触发 `onCancelled`。
+- **Native Worker v2 二进制 ABI 与 `V8ThreadToken<'op>`（`src/native_worker.rs`、`src/v8_thread_token.rs`、`src/transport_lib.rs`）：** 在兼容旧字符串 `op_native_worker_call` 基础上新增二进制 v2 帧头（12B 小端 / 22B 黄金向量）与 4 个 Deno Host Ops、定长槽位代次退役防护、三态撤单 `CancelAck`（`removed`/`requested`/`tooLate`）、进程与单 Worker 两级 RAII 预算（计算前按 `max_output_bytes` 预留并在合法输出后 `shrink_to` 退还差额）、`GuardedBinaryDelivery`/`GuardedTextDelivery` 经 `ToV8` 精准按原 `worker_idx` 归还以及 `PendingWorkBreakdown` 去重在途分项；接入 `@tiangz/native-language-core v0.18.0` 模块二进制 Worker 代码生成与 V8↔Rust 互操作验收；将 `!Send + !Sync` 的 `V8ThreadToken<'op>`、`V8IsolateBinding`、`V8ThreadLocalCell<T>`、`EntityWritebackGuard` 收敛至唯一库 crate `tiangz_transport`。
+- **Gate 端点级外部线协议编解码器与 `outer/tcp` 增量分帧器（`src/external_wire_codec.rs`、`src/config.rs`）：** 外部 listener 新增冷配置 `externalWireCodec`，内置 `tiangz-v1`（默认零拷贝）、`external-envelope-v1`（6B `"XE"`）、`custom-tcp-frame-v1`（仅 `outer/tcp`，10B `"TZCF"` 自定义增量分帧）与 `session-stateful-v1`（14B `"XS"` 每连接 XOR 掩码，不进广播缓存）；`audience=inner` 禁配非默认 codec；增量分帧器强制 `consumed > 0`、`maxPartialFrameBytes`、仅完整帧边界重置的 `partialFrameTimeoutMs` 与 `BufferBudget` 实时记账；新增兼容 Node TCP 客户端直连真实 Gate 的 `custom-tcp-frame-v1` 端到端往返测试。
+- **跨机资源租约栅栏、Gate 就绪屏障与构造期只读能力声明（`app/core/process/ResourceLeaseFence.ts`、`InternalFrameProtocol.ts`、`EntryScene.ts`、`src/transport.rs`）：** 新增 `InternalFrameMsgCode.ResourceLease (29995)` v1 信封（28B 固定头 + 4 段 UTF-8 + 内嵌帧，与 `Trace 29996` 最多叠放 2 层）及错误码 `ResourceLeaseFenceRejected (1018)` / `CapabilityUnsupported (1019)`；`ResourceEpochFenceTable` 严禁 TTL 淘汰并支持 `AdvanceAuthorityEra` 支配清理与 `ForgetFloor(key)`；`installGateLeaseFloor` 原子安装下界并清洗 TS 旧代可覆盖下行（返回 `ready: true`，保留已提交 `committedFactEventId` 事实并按 `16384` 上限 FIFO 去重）；移除可变 `EntryScene.setRuntimeCapabilities()` 改为构造期只读 `EntrySceneOptions.runtimeCapabilities`；收口 `module_model_export_probe.mjs` 仅接受结构化 `tiangz.model.check-unavailable` 信号。
+- **文档重组与静态门禁（`docs/`、`tools/verify_doc_links.mjs`）：** 完成三步文档整理（修复断链并新增 `verify:doc-links` 门禁；归档 v0.7/legacy 至 `docs/history/` 与发布说明至 `docs/releases/`；将 `docs/ai/project-context.md` 与 `docs/ai/business-development-manual.md` 精简为 `<= 30,720` UTF-8 字节的当前事实权威版）。
+
+### 依赖与兼容性
+
+- **`TiangZ-DBProxy` `v0.7.8` → `v0.8.1`（`a4221f8`，替代未发布标签 `v0.8.0`）：** 升级 Rust 客户端三包与 `@tiangz/dbproxy-sdk`，引入生产者幂等回执水位线与 `dbproxy_producer_sealed_epochs` 清理（迁移 `018`）、不可变追加事实冷热归档存储 API（迁移 `019`）、`LeaseAuthority` 与 `dbproxy_lease_requests` 清理（迁移 `020`），精确兼容含 `v0.7.8` 在内的 8 个历史协议指纹。迁移 `018`–`020` 无 DOWN 迁移且禁止直接降级回 `0.7.x`（迁移 `018` 开发库原地更新须清空重建；冻结提交 `2fc9bad` 已完成 15/15 真实 PG 18.6 验收 `RunId = v08_pg_accept_20261211_final`）。
+- **`@tiangz/native-language-core` `v0.17.3` → `v0.18.0`（`0ebf292`）：** 新增 `.native` `worker` 异步二进制语法校验与 TS/Rust v2 代码生成。
+- **升级影响：** 宿主 `--version` 升至 `0.8.0`，须重新编译宿主、重新生成运行时启动包并重启 Process；`app/core/public-api.lock.json` 锁定 **236 个 Stable exports**（签名 `20a21ac5b59a`）；四端客户端 SDK 默认 `tiangz-v1` 线格式保持兼容。
+
 ## 0.7.15 — 2026-12-08（正式版，标签 `v0.7.15`）
 
 相对 0.7.14：将固定依赖的 `TiangZ-DBProxy` Rust 客户端与 TypeScript SDK 从 `v0.7.7` 升级到 `v0.7.8`（`0e168f8`），并同步将 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级至 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告；wire 协议格式、协议指纹、Stable Core API（212 个导出）与四端游戏客户端 SDK 源码均不变。宿主 `--version` 升至 `0.7.15`，升级后须重建宿主并重启 Process。
