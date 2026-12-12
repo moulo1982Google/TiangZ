@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,12 +14,32 @@ const args = new Set(process.argv.slice(2));
 const verbose = args.has("--verbose");
 const jsonOutput = args.has("--json");
 
-const mdFiles = collectMarkdownFiles(root);
+const inGitRepo = isInsideGitWorkTree(root);
+const mdFiles = inGitRepo ? collectGitMarkdownFiles(root) : collectMarkdownFiles(root);
 const issues = [];
+const localTargets = [];
 
 for (const filePath of mdFiles) {
-  scanMarkdownFile(filePath, issues);
+  scanMarkdownFile(filePath, issues, localTargets);
 }
+
+if (inGitRepo && localTargets.length > 0) {
+  for (const ignored of findGitIgnoredTargets(root, localTargets)) {
+    issues.push({
+      file: ignored.file,
+      line: ignored.line,
+      reason: "gitignored-target",
+      target: ignored.target,
+    });
+  }
+}
+
+issues.sort(
+  (left, right) =>
+    left.file.localeCompare(right.file) ||
+    left.line - right.line ||
+    left.target.localeCompare(right.target),
+);
 
 if (jsonOutput) {
   console.log(
@@ -55,10 +76,92 @@ if (issues.length > 0) {
 console.log(`文档链接检查通过：已检查 ${mdFiles.length} 个 Markdown 文件，0 个失效或非法链接。`);
 
 /**
- * 递归收集仓库内全部 Markdown 文件（排除 node_modules、target、.git）。
+ * 检测给定目录是否位于 Git 工作树内。
+ *
+ * Checks whether the given directory is inside a Git work tree.
+ */
+function isInsideGitWorkTree(directory) {
+  const probe = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+    cwd: directory,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  return !probe.error && probe.status === 0 && probe.stdout.trim() === "true";
+}
+
+/**
+ * 通过 `git ls-files` 收集仓库内已跟踪及未被忽略的 Markdown 文件，自动跳过 `.gitignore` 与 `.git/info/exclude` 匹配项。
+ *
+ * Collects tracked and non-ignored Markdown files via `git ls-files`, automatically
+ * skipping files matched by `.gitignore` or `.git/info/exclude`.
+ */
+function collectGitMarkdownFiles(directory) {
+  const listed = spawnSync(
+    "git",
+    ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+    {
+      cwd: directory,
+      encoding: "utf8",
+      windowsHide: true,
+      maxBuffer: 32 * 1024 * 1024,
+    },
+  );
+  if (listed.error) throw listed.error;
+  if (listed.status !== 0) {
+    throw new Error(`git ls-files failed (exit ${listed.status}): ${listed.stderr.trim()}`);
+  }
+  const results = [];
+  for (const rel of listed.stdout.split("\0")) {
+    if (!rel || !rel.toLowerCase().endsWith(".md")) continue;
+    if (rel.split("/").some((segment) => excludedDirs.has(segment))) continue;
+    const absolute = path.resolve(directory, rel);
+    if (!existsSync(absolute)) continue;
+    results.push(absolute);
+  }
+  results.sort();
+  return results;
+}
+
+/**
+ * 批量通过 `git check-ignore -z --stdin` 检查本地链接目标是否命中 `.gitignore` 或 `.git/info/exclude`。
+ *
+ * Batch-checks local link targets via `git check-ignore -z --stdin` to reject links
+ * pointing to paths matched by `.gitignore` or `.git/info/exclude` (excluding tracked files).
+ */
+function findGitIgnoredTargets(directory, targets) {
+  const querySet = new Set();
+  for (const item of targets) {
+    querySet.add(item.relFromRoot);
+    if (item.isDirectory) querySet.add(`${item.relFromRoot}/`);
+  }
+  if (querySet.size === 0) return [];
+  const check = spawnSync("git", ["check-ignore", "-z", "--stdin"], {
+    cwd: directory,
+    input: `${[...querySet].join("\0")}\0`,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (check.error) throw check.error;
+  if (check.status !== 0 && check.status !== 1) {
+    throw new Error(`git check-ignore failed (exit ${check.status}): ${check.stderr.trim()}`);
+  }
+  const ignoredSet = new Set(
+    check.status === 0 ? check.stdout.split("\0").filter(Boolean) : [],
+  );
+  if (ignoredSet.size === 0) return [];
+  return targets.filter(
+    (item) =>
+      ignoredSet.has(item.relFromRoot) ||
+      (item.isDirectory && ignoredSet.has(`${item.relFromRoot}/`)),
+  );
+}
+
+/**
+ * 递归收集仓库内全部 Markdown 文件（排除 node_modules、target、.git）；仅在非 Git 目录下回退使用。
  *
  * Recursively collects all Markdown files in the repository, excluding
- * node_modules, target, and .git directories.
+ * node_modules, target, and .git directories; used as a fallback outside Git work trees.
  */
 function collectMarkdownFiles(directory) {
   const results = [];
@@ -84,7 +187,7 @@ function collectMarkdownFiles(directory) {
  * Scans inline links and reference definitions in a Markdown file while
  * skipping fenced code blocks and inline code spans.
  */
-function scanMarkdownFile(filePath, results) {
+function scanMarkdownFile(filePath, results, localTargets) {
   const content = readFileSync(filePath, "utf8");
   const lines = content.split(/\r?\n/);
   let inFence = false;
@@ -116,12 +219,12 @@ function scanMarkdownFile(filePath, results) {
     const refMatch = masked.match(/^\s{0,3}\[[^\]]+\]:\s*(?:<([^>\r\n]+)>|([^\s]+))/);
     if (refMatch) {
       const rawTarget = (refMatch[1] ?? refMatch[2] ?? "").trim();
-      validateTarget(filePath, lineNumber, rawTarget, results);
+      validateTarget(filePath, lineNumber, rawTarget, results, localTargets);
       continue;
     }
 
     for (const rawTarget of extractInlineLinkTargets(masked)) {
-      validateTarget(filePath, lineNumber, rawTarget, results);
+      validateTarget(filePath, lineNumber, rawTarget, results, localTargets);
     }
   }
 }
@@ -252,12 +355,14 @@ function extractInlineLinkTargets(line) {
 }
 
 /**
- * 校验单个链接目标：忽略外部 URL 与纯锚点，拒绝本机兄弟仓路径、越界路径与不存在的本地目标。
+ * 校验单个链接目标：忽略外部 URL 与纯锚点，拒绝本机兄弟仓路径、越界路径与不存在的本地目标，
+ * 并收集已存在的仓内目标供后续批量检测 `.gitignore`/`.git/info/exclude`。
  *
- * Validates a single link target: ignores external URLs and pure anchors, and
- * rejects local sibling repo paths, out-of-repo escapes, and missing local targets.
+ * Validates a single link target: ignores external URLs and pure anchors, rejects
+ * local sibling repo paths, out-of-repo escapes, and missing local targets, and
+ * records existing in-repo targets for batch `.gitignore`/`.git/info/exclude` checks.
  */
-function validateTarget(filePath, lineNumber, rawTarget, results) {
+function validateTarget(filePath, lineNumber, rawTarget, results, localTargets) {
   if (!rawTarget || rawTarget.startsWith("#")) return;
   if (/^(?:https?:|mailto:|tel:|data:|javascript:|vscode:|file:)/i.test(rawTarget)) {
     return;
@@ -308,6 +413,18 @@ function validateTarget(filePath, lineNumber, rawTarget, results) {
       line: lineNumber,
       reason: "missing-target",
       target: rawTarget,
+    });
+    return;
+  }
+
+  const normalizedRel = relFromRoot.replaceAll("\\", "/");
+  if (normalizedRel && normalizedRel !== ".") {
+    localTargets.push({
+      file: relativeFile,
+      line: lineNumber,
+      target: rawTarget,
+      relFromRoot: normalizedRel,
+      isDirectory: statSync(resolved).isDirectory(),
     });
   }
 }

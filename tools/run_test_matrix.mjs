@@ -80,6 +80,7 @@ const profiles = Object.freeze({
     cargoStep("build runtime", ["build", "--bin", "TiangZ", ...featureArguments]),
     npmStep("verify:quick"),
     npmStep("test:module-host"),
+    npmStep("test:external-wire-codec-roundtrip"),
     npmStep("test:game-project"),
     npmStep("test:game-project-dev"),
     npmStep("test:hotfix-load"),
@@ -326,7 +327,12 @@ function selfTest() {
   assert.equal(scaled.status, 0, scaled.stderr);
   const scaledPlan = JSON.parse(scaled.stdout);
   assert.equal(scaledPlan.timeoutScale, 2);
-  for (const [name, timeoutMs] of [["build runtime", 3_600_000], ["verify:quick", 10_800_000], ["test:hotfix-load", 600_000]]) {
+  for (const [name, timeoutMs] of [
+    ["build runtime", 3_600_000],
+    ["verify:quick", 10_800_000],
+    ["test:external-wire-codec-roundtrip", 600_000],
+    ["test:hotfix-load", 600_000],
+  ]) {
     assert.equal(scaledPlan.steps.find(step => step.name === name)?.timeoutMs, timeoutMs);
   }
   for (const [profile, steps] of Object.entries(profiles)) {

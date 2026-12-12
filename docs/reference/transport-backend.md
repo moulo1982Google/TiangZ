@@ -274,7 +274,7 @@ npm run perf:map-capacity -- \
 
 ### 兼容客户端对接示例（Node / TypeScript TCP `custom-tcp-frame-v1`）
 
-以下最小帧编解码与 `tests/unit/external_wire_codec_client_roundtrip.test.ts` 一致，可直接通过 `node:net` 对接配置了 `protocol: "tcp", audience: "outer", externalWireCodec: { codecId: "custom-tcp-frame-v1", version: 1 }` 的 Gate：
+以下最小帧编解码与 `tests/runtime/external_wire_codec_client_roundtrip.spec.ts` 一致，可直接通过 `node:net` 对接配置了 `protocol: "tcp", audience: "outer", externalWireCodec: { codecId: "custom-tcp-frame-v1", version: 1 }` 的 Gate：
 
 ```ts
 const MAGIC = Buffer.from("TZCF", "ascii");
@@ -302,4 +302,4 @@ function encodeCustomTcpFrameV1(msgcode: number, extRpcId: bigint | undefined, b
 // 凑齐 10+bodyLen 后解析 msgcode(u16 LE)、可选 extRpcId(u64 LE) 与 protobuf body。
 ```
 
-- **验证边界**：主仓库 `tests/unit/external_wire_codec_client_roundtrip.test.ts` 已通过真实 Node TCP 客户端对接真实 TiangZ Gate 进程，覆盖分片/粘包、并发外部 64 位 RPC ID 往返、服务端主动推送与异常关闭回收；四端游戏客户端 SDK（TypeScript/C#/C++/Godot）默认继续使用 `tiangz-v1`，业务若在某游戏端口切换自定义外部编解码器，需在对应客户端传输层同步实现同一线格式与增量分帧器。
+- **验证边界**：主仓库 `tests/runtime/external_wire_codec_client_roundtrip.spec.ts`（独立命令 `npm run test:external-wire-codec-roundtrip`，由 `npm run verify` 在构建调试宿主后自动执行）已通过真实 Node TCP 客户端对接真实 TiangZ Gate 进程，覆盖分片/粘包、并发外部 64 位 RPC ID 往返、服务端主动推送与异常关闭回收；四端游戏客户端 SDK（TypeScript/C#/C++/Godot）默认继续使用 `tiangz-v1`，业务若在某游戏端口切换自定义外部编解码器，需在对应客户端传输层同步实现同一线格式与增量分帧器。

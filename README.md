@@ -1,4 +1,4 @@
-> 本轮发布：`v0.8.0`（2026-12-11）：完整落地 v0.8 五大架构演进（Timer 物理堆摘除与在途排空、Native Worker v2 二进制 ABI / 三态撤单 / 两级 RAII 预算 / `V8ThreadToken<'op>`、Gate 端点级 `externalWireCodec` 4 种编解码器与 `outer/tcp` 增量分帧器、跨机资源租约栅栏 `ResourceLease (29995)` / Gate 下行就绪屏障 / 构造期只读 `EntrySceneOptions.runtimeCapabilities`、以及三步文档重组与 `verify:doc-links` 门禁），并将固定依赖升级至 `TiangZ-DBProxy v0.8.1`（`a4221f8`，替代未发布 GitHub Release 的 `v0.8.0` 标签）与 `@tiangz/native-language-core v0.18.0`（`0ebf292`）。Stable Core API（`app/core/public-api.lock.json`）扩展至 **236 个导出**（签名 `20a21ac5b59a`）；升级后须重建宿主二进制、重新生成启动包并重启 Process。见 [RELEASE-v0.8.0.md](docs/releases/RELEASE-v0.8.0.md)。
+> 本轮发布：`v0.8.1`（2026-12-12，替代已推送但未发布 GitHub Release 的 `v0.8.0` 标签）：在 `v0.8.0` 完整落地 v0.8 五大架构演进（Timer 物理堆摘除与在途排空、Native Worker v2 二进制 ABI / 三态撤单 / 两级 RAII 预算 / `V8ThreadToken<'op>`、Gate 端点级 `externalWireCodec` 4 种编解码器与 `outer/tcp` 增量分帧器、跨机资源租约栅栏 `ResourceLease (29995)` / Gate 下行就绪屏障 / 构造期只读 `EntrySceneOptions.runtimeCapabilities`、三步文档重组与 `verify:doc-links` 门禁）并锁定 `TiangZ-DBProxy v0.8.1`（`a4221f8`）与 `@tiangz/native-language-core v0.18.0`（`0ebf292`）的基础上，修复两项 CI 阻断问题（清除 `docs/README.md` 中 `.git/info/exclude` 本地链接并加固 `verify:doc-links` 拦截 gitignored 目标；将依赖真实调试宿主的 `external_wire_codec_client_roundtrip` 迁至 `tests/runtime/external_wire_codec_client_roundtrip.spec.ts` 并接入 `npm run verify`，使纯 Node `test:unit` 与 `coverage` 工作流不再依赖 Rust 二进制）。Stable Core API（`app/core/public-api.lock.json`）保持 **236 个导出**（签名 `20a21ac5b59a`）；升级后须重建宿主二进制、重新生成启动包并重启 Process。见 [RELEASE-v0.8.1.md](docs/releases/RELEASE-v0.8.1.md)。
 
 # TiangZ
 [![verify](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/moulo1982Google/TiangZ/actions/workflows/verify.yml)
@@ -8,7 +8,7 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ?label=license)](LICENSE)
 
-TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.8.0`（2026-12-11 正式版）；上一正式版 `v0.7.15` 于 2026-12-08 发布。
+TiangZ 是 Rust Runtime + TypeScript 的模块化游戏服务端框架。当前版本为 `0.8.1`（2026-12-12 正式版，替代未发布 GitHub Release 的 `v0.8.0` 标签）；上一正式版 `v0.7.15` 于 2026-12-08 发布。
 
 MMORPG 不再是内置宿主：服务端模块、协议、配置、Native 游戏数据与六个客户端都在同级 TiangZ-Examples。TiangZ-ModuleGame 和 TiangZ-WoW335 显式依赖该 MMORPG 模块；SLG 不需要安装它。
 

@@ -170,7 +170,7 @@ Machine
 
 ### 8.1 版本与工具链基线
 
-- **引擎正式基线**：`0.8.0`（2026-12-11，`package.json` / `Cargo.toml`，发布说明见 [RELEASE-v0.8.0.md](../releases/RELEASE-v0.8.0.md)，Stable Core API 锁 236 个导出，签名 `20a21ac5b59a`）；已完整落地上述 `v0.8` 全部运行时、协议与文档门禁能力。
+- **引擎正式基线**：`0.8.1`（2026-12-12，`package.json` / `Cargo.toml`，替代已推送但未发布 GitHub Release 的 `v0.8.0` 标签，发布说明见 [RELEASE-v0.8.1.md](../releases/RELEASE-v0.8.1.md)，Stable Core API 锁 236 个导出，签名 `20a21ac5b59a`）；完整落地上述 `v0.8` 全部运行时、协议与文档门禁能力，并将 `verify:doc-links`（拦截 `[gitignored-target]`）与真实宿主测试 `tests/runtime/external_wire_codec_client_roundtrip.spec.ts`（独立于纯 Node `tests/**/*.test.ts`）纳入正式门禁。
 - **核心依赖锁定**：Rust `deno_core = 0.412`、`serde_json = 1.0.157`（修复 `RUSTSEC-2026-0649`/`0650`）；DBProxy 客户端（`tiangz-dbproxy-{client,core,protocol}`）与 `@tiangz/dbproxy-sdk` 固定套件 tag `v0.8.1`（`a4221f8`，替代未发布 GitHub Release 的 `v0.8.0` 标签，引入迁移 `018`–`020`、`producer_watermark_v1`、`lease_fencing_v1` 与冷热归档存储 API，无 DOWN 迁移禁止直接降级回 `0.7.x`）；`@tiangz/native-language-core = v0.18.0`（`0ebf292`）；`@tiangz/developer-tools-core = v0.16.6`；Node `24.x` / npm `11.x` / TypeScript `6.0` / Vitest `5.0` / esbuild `0.28`。
 - **明确暂缓方向**：Wasm 与 Rhai 仅作未来候选，当前不接入、不建兼容层；跨机器多 Process 热更尚无分布式 Prepare/Commit；客户端自动容量推荐未纳入 Core。
 

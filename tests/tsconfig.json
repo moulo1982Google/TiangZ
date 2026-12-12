@@ -5,5 +5,5 @@
     "rootDir": "..",
     "types": ["node", "vitest"]
   },
-  "include": ["unit/**/*.test.ts", "../vitest.config.ts"]
+  "include": ["unit/**/*.test.ts", "runtime/**/*.spec.ts", "runtime/vitest.config.ts", "../vitest.config.ts"]
 }

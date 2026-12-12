@@ -123,7 +123,7 @@
 
 - **冷配置规则**：在外部 Scene listener 配置 `externalWireCodec`（改动须重启 Process），内置 4 种受信任 Rust 实现：`tiangz-v1`（默认零拷贝）、`external-envelope-v1`（6B `"XE"`）、`custom-tcp-frame-v1`（10B `"TZCF"` 自定义增量分帧）、`session-stateful-v1`（14B `"XS"` 每连接 XOR 掩码，不进入 `BroadcastEncodeCache`）。
 - **准入硬限制**：`audience=inner` 严禁配置非默认 codec；`custom-tcp-frame-v1` 强制 `audience=outer` 且 `protocol=tcp`（不适用于 `auto`/`websocket`/`kcp`/`mixed`）；解码后仍受 `validate_frame_access(External)`、`allowedMsgcodes`、`maxExpansionRatio`、`maxParseSteps`、`maxPendingRpcs`、`maxPartialFrameBytes` 与 `partialFrameTimeoutMs` 约束。
-- **客户端同步**：四端 SDK 默认沿用 `tiangz-v1`；启用自定义 codec 须同步客户端线格式实现，对接示例见 `tests/unit/external_wire_codec_client_roundtrip.test.ts` 与 [传输协议参考](../reference/transport-backend.md#端点级外部线协议编解码器externalwirecodec)。
+- **客户端同步**：四端 SDK 默认沿用 `tiangz-v1`；启用自定义 codec 须同步客户端线格式实现，对接示例见 `tests/runtime/external_wire_codec_client_roundtrip.spec.ts`（`npm run test:external-wire-codec-roundtrip`）与 [传输协议参考](../reference/transport-backend.md#端点级外部线协议编解码器externalwirecodec)。
 
 ---
 
@@ -166,6 +166,7 @@
 | Luban 单模板 `schema.ts` 超 1,048,576 字符静默截断报 `TS1005`（生成器缺陷，已修） | Scriban 默认 `LimitToString` 为 1M；现改用去注释模板与 Luban 插件目标 `tiangz-typescript-json`（上限 8M）并在发布前校验 `...` 与语法 | 禁手补生成物、设上限为 0 或改收录的官方 Luban 目录；复测 `node tools/module_game_config_limit_self_test.mjs` |
 | 新 worktree `npm ci --ignore-scripts` 缺 Git 依赖入口（环境准备错误） | 跳过 `prepare` 导致 `@tiangz/native-language-core`/`developer-tools-core`/`dbproxy-sdk` 缺失 dist；执行正常 `npm ci --no-audit --no-fund` | 禁从旧 worktree 拷 `dist`/`Generated` 或把类型改 `any`；复测 `npm run codegen` + `npm run check` |
 | 文档写入内网地址/本机路径导致 `verify:no-local-traces` 失败，或顺手更新落后 `public-api.lock.json`（门禁/证据风险） | 公共文档只留仓库相对路径、PR 号与 Git origin；更新 API 锁前先做 AST 差异评审区分既有漂移 | 禁加扫描白名单或拿旧二进制/缓存结果冒充当前通过；复测 `npm run verify:no-local-traces` 与 `node tools/verify_core_api.mjs --strict-lock` |
+| 公共文档链接 `.git/info/exclude` 文件，或依赖 Rust 宿主的测试留在 `tests/**/*.test.ts` 导致无 Rust 的 `coverage` CI 失败（门禁/夹具错误，已修） | `verify:doc-links` 须用 `git ls-files --exclude-standard` + `git check-ignore` 本地拦截 `[gitignored-target]`；拉起 `target/debug/TiangZ` 的 Vitest 用例须放在 `tests/runtime/*.spec.ts` 并接入 `npm run verify`（`TiangZ-Examples@v0.7.3` coverage 硬编码匹配 `tests/**/*.test.ts`） | 禁删本地 exclude 文件或在 `coverage` 中静默跳过；复测 `npm run verify:doc-links`、`npm run test:unit` 与 `npm run test:external-wire-codec-roundtrip` |
 
 ### 0.7 首批运行时修复与构建环境（2026-09-25）
 

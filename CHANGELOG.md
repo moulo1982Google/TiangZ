@@ -1,6 +1,15 @@
 # 版本记录
 
-## 0.8.0 — 2026-12-11（正式版，标签 `v0.8.0`）
+## 0.8.1 — 2026-12-12（正式版，标签 `v0.8.1`，替代未发布标签 `v0.8.0`）
+
+相对 0.8.0（已推送但未发布 GitHub Release 的标签 `v0.8.0`，保留原标签不动）：修复两项 GitHub Actions CI 阻断问题，运行时代码、协议锁、Stable Core API（**236 个导出**，签名 `20a21ac5b59a`）、四端客户端 SDK 与固定依赖（`TiangZ-DBProxy v0.8.1` `a4221f8`、`@tiangz/native-language-core v0.18.0` `0ebf292`）均无变更；宿主 `--version` 升至 `0.8.1`，升级后须重建宿主二进制、重新生成启动包并重启 Process。完整发行说明（含 v0.8 全部能力摘要与迁移约束）见 [docs/releases/RELEASE-v0.8.1.md](docs/releases/RELEASE-v0.8.1.md)。
+
+### CI 与测试门禁修复
+
+- **文档链接门禁（`docs/README.md`、`tools/verify_doc_links.mjs`）：** 移除 `docs/README.md` 对两份仅存于 `.git/info/exclude` 的本地外审归档文件的链接（保留本地磁盘文件不删除）；加固 `tools/verify_doc_links.mjs`，在 Git 仓库内改由 `git ls-files --cached --others --exclude-standard -z` 收集待扫描 Markdown（自动跳过被忽略文件），并在扫描后通过单次批量 `git check-ignore -z --stdin` 拦截指向 `.gitignore` 或 `.git/info/exclude` 的本地链接目标（报错 `[gitignored-target]`），在推送前即本地阻断此类断链泄漏。
+- **纯 Node 单测/覆盖率与真实宿主测试解耦（`tests/runtime/external_wire_codec_client_roundtrip.spec.ts`、`tests/runtime/vitest.config.ts`、`tests/tsconfig.json`、`package.json`、`tools/run_test_matrix.mjs`）：** 将拉起 `target/debug/TiangZ` 的 `external_wire_codec_client_roundtrip` 测试迁出 `tests/unit/`（使用 `.spec.ts` 避开 `vitest.config.ts` 与 `TiangZ-Examples@v0.7.3` `coverage` 任务硬编码的 `tests/**/*.test.ts` 匹配），新增 `npm run test:external-wire-codec-roundtrip` 并接入 `tools/run_test_matrix.mjs` 的 `full` 矩阵（位于 `build runtime` 与 `test:module-host` 之后，覆盖 Win/Linux `verify` 与 Rust `llvm-cov`），同步纳入 `tests/tsconfig.json` 类型检查并更新相关文档引用。
+
+## 0.8.0 — 2026-12-11（已推送标签 `v0.8.0`，未发布 GitHub Release，由 `v0.8.1` 替代）
 
 相对 0.7.15：完整落地 v0.8 五大架构演进与三步文档重组及 `verify:doc-links` 静态门禁，固定依赖升级至 `TiangZ-DBProxy v0.8.1`（`a4221f8`，替代未发布 GitHub Release 的 `v0.8.0` 标签）与 `@tiangz/native-language-core v0.18.0`（`0ebf292`）。Stable Core API（`app/core/public-api.lock.json`）扩展至 **236 个导出**（签名 `20a21ac5b59a`）；宿主 `--version` 升至 `0.8.0`，升级后须重建宿主二进制、重新生成启动包并重启 Process。完整发行说明、DBProxy 迁移 `018`–`020` 不可逆回退限制与非阻断遗留清单见 [docs/releases/RELEASE-v0.8.0.md](docs/releases/RELEASE-v0.8.0.md)。
 

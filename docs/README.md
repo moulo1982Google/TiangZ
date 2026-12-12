@@ -9,8 +9,6 @@
 - [Codex、Claude 与 Cindy 技能交付](ai/assistant-packages.md)：三端 AI 技能包构建与分发说明。
 - [AI 开发判断场景](ai/development-guardrails-scenarios.md)：典型架构与持久化判断案例。
 - [外网七日测试：首次分析与后续对比基线](ai/external-7d-analysis-baseline-20260917.md)：外网七日测试基线与证据索引。
-- [TiangZ v0.7.12 全仓异常深度审计核验意见](ai/external-v0.7.12-exception-audit-review-20261204.md)：异常边界外部审计核验。
-- [TiangZ v0.7.12 异常边界修复代码审查](ai/v0.7.12-exception-fixes-code-review-20261204.md)：异常边界修复复审记录。
 - [AI 开发规则、工程检查与领域复用设计](design/development-guardrails/README.md)：插件、检查工具与游戏复用总设计。
   - [实施计划](design/development-guardrails/implementation-plan.md)
   - [验收矩阵与反例](design/development-guardrails/validation-matrix.md)

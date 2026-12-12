@@ -1,6 +1,6 @@
 {
   "name": "ets-runtime",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "private": true,
   "license": "Apache-2.0",
   "packageManager": "npm@11.18.0",
@@ -133,6 +133,7 @@
     "verify:quick": "node tools/run_test_matrix.mjs quick",
     "verify": "node tools/run_test_matrix.mjs full",
     "test:unit": "vitest run",
+    "test:external-wire-codec-roundtrip": "vitest run --config tests/runtime/vitest.config.ts tests/runtime/external_wire_codec_client_roundtrip.spec.ts",
     "test:unit:typecheck": "tsc --noEmit -p tests/tsconfig.json",
     "test:unit:coverage": "node tools/integration_coverage.mjs",
     "test:matrix-runner": "node tools/run_test_matrix.mjs --self-test",
