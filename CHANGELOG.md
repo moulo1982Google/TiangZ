@@ -1,5 +1,13 @@
 # 版本记录
 
+## 0.8.2 — 2026-12-24（正式版，标签 `v0.8.2`）
+
+相对 0.8.1：开发依赖安全补丁版，修复 `security` 工作流（`npm run audit:dependencies`）报告的 `vite` 严重安全公告 `GHSA-p4f5-76q4-ffq7`（`npm=0, cargo=0, excepted=0`）。Rust/TypeScript 运行时源码、协议锁、Stable Core API（**236 个导出**，签名 `20a21ac5b59a`）、四端游戏客户端 SDK 以及远端套件依赖锁定（`TiangZ-DBProxy v0.8.1` `a4221f8`、`@tiangz/native-language-core v0.18.0` `0ebf292`、`@tiangz/developer-tools-core v0.16.6`）均无变更；宿主 `--version` 升至 `0.8.2`，升级后须重建宿主二进制、重新生成运行时启动包并重启 Process。完整发行说明见 [docs/releases/RELEASE-v0.8.2.md](docs/releases/RELEASE-v0.8.2.md)。
+
+### 依赖安全修复
+
+- **`vite` `8.3.5` → `8.4.6`（`package-lock.json`，`vitest@5.0.5` 传递开发依赖）：** 通过 `npm audit fix` 升级至修复版本，消除 `GHSA-p4f5-76q4-ffq7`（Vite 网络暴露开发服务器远程代码执行，Critical）；同步更新其传递开发依赖 `rolldown`（`1.2.16` → `1.6.0` 及其全平台 `@rolldown/binding-*` 可选包）、`@rolldown/pluginutils`（`1.0.1` → `1.1.2`）、`@oxc-project/types`（`0.156.0` → `0.164.0`）、`postcss`（`8.5.32` → `8.5.35`）、`source-map-js`（`1.2.2` → `1.3.0`）并新增 Windows 可选开发依赖 `napi-windows-process-start-time`（`0.1.0`）。生产依赖与 `Cargo.lock` 第三方 crate 均无变化；`codegen.manifest.json` 随 `package.json` 版本变更同步刷新。
+
 ## 0.8.1 — 2026-12-12（正式版，标签 `v0.8.1`，替代未发布标签 `v0.8.0`）
 
 相对 0.8.0（已推送但未发布 GitHub Release 的标签 `v0.8.0`，保留原标签不动）：修复两项 GitHub Actions CI 阻断问题，运行时代码、协议锁、Stable Core API（**236 个导出**，签名 `20a21ac5b59a`）、四端客户端 SDK 与固定依赖（`TiangZ-DBProxy v0.8.1` `a4221f8`、`@tiangz/native-language-core v0.18.0` `0ebf292`）均无变更；宿主 `--version` 升至 `0.8.1`，升级后须重建宿主二进制、重新生成启动包并重启 Process。完整发行说明（含 v0.8 全部能力摘要与迁移约束）见 [docs/releases/RELEASE-v0.8.1.md](docs/releases/RELEASE-v0.8.1.md)。
